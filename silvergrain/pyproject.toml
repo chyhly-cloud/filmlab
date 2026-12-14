@@ -12,7 +12,9 @@ license = { text = "见仓库 LICENSE; data/colour_films.json 为 CC BY-SA 4.0 (
 dependencies = ["numpy>=1.24", "scipy>=1.10"]
 
 [project.optional-dependencies]
-image = ["pillow>=9", "imageio>=2.20"]
+image = ["pillow>=9", "tifffile", "imagecodecs"]            # 16 位 PNG 需要 imagecodecs; TIFF 用 tifffile
+heif = ["pillow-heif"]                                     # HEIC / HEIF 输入
+raw = ["rawpy"]                                            # DNG / 相机 RAW 输入
 test = ["pytest>=7", "pillow>=9"]
 
 [project.scripts]

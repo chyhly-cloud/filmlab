@@ -42,10 +42,10 @@ python -m silvergrain.validation                     # 独立检验, 结果写�
 python -m silvergrain.examples.apply_grain synthetic out.jpg --film kodak_trix_400 --developer rodinal --phone out_phone.jpg
 ```
 
-### 2.1 给自己的照片加颗粒（命令行，T55k）
+### 2.1 给自己的照片加颗粒（命令行，T55k；手机 / 相机照片的读写 T55l）
 
 ```bash
-python -m silvergrain 照片.jpg 照片_trix.jpg                                    # 默认: Tri-X 400 / D-76, 只加颗粒
+python -m silvergrain IMG_1234.HEIC IMG_1234_trix.jpg                           # 默认: Tri-X 400 / D-76, 只加颗粒
 python -m silvergrain 照片.jpg 照片_rodinal.jpg --film kodak_trix_400 --developer rodinal
 python -m silvergrain 照片.jpg 照片_portra.jpg --film kodak_portra_400            # 彩色负片的颗粒
 python -m silvergrain 照片.jpg 照片_portra_full.jpg --film kodak_portra_400 --mode full   # 整卷胶片: 该片的影调与颜色
@@ -53,9 +53,23 @@ python -m silvergrain IMG_0001.dng 黑白.tif --film kodak_trix_400 --mode full 
 python -m silvergrain --list                                                    # 可用的胶片、显影液、画幅
 ```
 
-- **输入**：JPEG / PNG / TIFF（8 / 16 位，按 sRGB 解码）。DNG 与相机 RAW（.dng .cr2 .cr3 .nef .arw .raf …）需要 `pip install rawpy`。
-  - RAW 解成线性 sRGB（相机白平衡，不自动提亮），再乘一个常数，使亮度的第 99 百分位 = 0.85（`--raw-p99`）。这相当于相机的曝光提升，不改影调。
-- **输出**：`.jpg` / `.png` 为 8 位；`--bits 16` 输出 `.png` / `.tif`（需要 imageio 或 tifffile）。尺寸与输入相同（`--output-px` 可缩小）。
+- **输入**（直接用手机或相机导出的文件，不用先转换）：
+  - JPEG / PNG / TIFF / WebP，8 位或 16 位；灰度、灰度 + 透明、RGBA、调色板图都可以。
+  - HEIC / HEIF（iPhone 默认格式；10 位也可以）：需要 `pip install pillow-heif`，没装时会提示。
+  - DNG 与相机 RAW（.dng .cr2 .cr3 .nef .arw .raf …）：需要 `pip install rawpy`。RAW 按线性 ProPhoto 解出（相机白平衡，不自动提亮，不截掉 sRGB 之外的颜色），再乘一个常数使亮度的第 99 百分位 = 0.85（`--raw-p99`）。
+  - 16 位 PNG 需要 `pip install imagecodecs`（Pillow 只能读成 8 位，没装时会提示）；TIFF 用 tifffile。
+- **方向**：手机照片的 EXIF 方向会先转正，输出是正的，方向标记写成 1。
+- **颜色**：
+  - 照片里嵌入的色彩配置（ICC）会被读出：iPhone / 安卓的 Display P3、相机的 Adobe RGB、ProPhoto 等都按它们自己的颜色解码。没有 ICC 时看 EXIF（Adobe RGB 的 "R03" 标记）与 HEIC 的 nclx；都没有就按 sRGB。
+  - 胶片收到的是照片真实的颜色（包括 sRGB 装不下的鲜艳红、绿），不会先被截到 sRGB。
+  - `grain` 模式输出写回输入的色彩空间，并嵌入同一份 ICC：除了颗粒，看起来和原图一样。RAW 输出 Display P3。
+  - `full` 模式输出 sRGB（输入带 ICC 时嵌入 sRGB 配置）：输出的影调与颜色是冲印店扫描出来的 sRGB 码值，没有 sRGB 之外的颜色。
+  - CMYK 的 JPEG / TIFF 需要嵌入 ICC（经 littlecms 转成 sRGB），没有 ICC 时报错。
+- **输出**：
+  - `.jpg` / `.webp` 为 8 位；`.png` / `.tif` 可以 8 位或 16 位（`--bits 16`）。尺寸与输入相同（`--output-px` 可缩小）。
+  - EXIF（相机、镜头、曝光、时间、GPS …）原样保留，但去掉缩略图、方向写成 1；图像说明（ImageDescription）里记下 silvergrain 的参数，例如 `silvergrain 0.1.0: film=kodak_trix_400 developer=d76 grain_scale=1.0 … seed=0`。
+  - 透明度在 PNG / TIFF / WebP 里保留；JPEG 没有透明度。
+  - 命令行结束时会打印读入的色彩空间与位深，以及做过的转换（例如 "CMYK 经 littlecms 转为 sRGB"）。
 - **常用参数**：
   - `--film`、`--developer`（黑白片；默认 D-76）；
   - `--grain-scale` 颗粒粗细 k（0.5–3）；
@@ -69,13 +83,14 @@ python -m silvergrain --list                                                    
   - `grain`（默认）保留照片本身的影调与颜色，只加这卷胶片、这家冲印店扫描出来会有的颗粒；
   - `full` 把照片当作景物，重新拍在这卷胶片上并由冲印店印出（黑白片得到黑白照片，Portra 有自己的影调与颜色）。
   - 想要颗粒更明显：用更小的画幅（`--format half`）、Rodinal、或 `--grain-scale 1.5–2`。不要指望在手机尺寸看到 35 mm 的颗粒：缩小会平均掉颗粒。
-- **速度与内存**（4 核；`--workers` 默认按 CPU 数与可用内存自动选，结果与并行数无关）：见第 7 节。
+- **速度与内存**（4 核；`--workers` 默认按 CPU 数与可用内存自动选，结果与并行数无关）：见第 7 节。5000 万像素的手机 / 相机照片也能跑（T55l 实测见 docs）。
 - 同样的事在 Python 里：
 
 ```python
 import silvergrain as sg
-r = sg.apply_to_image("照片.jpg", "kodak_portra_400", mode="grain", seed=1)   # 也可以传线性浮点数组
-r.save("照片_portra.jpg")                                                      # 或 r.linear (线性 sRGB 浮点)
+r = sg.apply_to_image("IMG_1234.HEIC", "kodak_portra_400", mode="grain", seed=1)   # 也可以传线性浮点数组 (线性 sRGB)
+r.save("IMG_1234_portra.jpg")         # 写回照片的色彩空间、ICC 与 EXIF; r.linear 是线性 sRGB 原色的浮点 (广色域的颜色可 < 0 或 > 1)
+ph = sg.read_photo("IMG_1234.HEIC")   # 只读文件: ph.linear, ph.space ("display_p3" …), ph.icc, ph.exif, ph.alpha
 ```
 
 ## 3. API

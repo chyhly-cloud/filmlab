@@ -1,12 +1,14 @@
-"""给任意照片加银盐颗粒的命令行 (T55k)。
+"""给任意照片加银盐颗粒的命令行 (T55k; T55l: 方向、色彩配置、HEIC、位深、透明度、元数据)。
 
     python -m silvergrain 输入 输出 [--film kodak_trix_400] [--developer d76] [--grain-scale 1.0] [--format 35mm]
                           [--mode grain|full] [--filter 25] [--ev 0] [--seed 0] [--bits 8|16] [--workers auto]
                           [--output-px N] [--timing auto|fixed] [--raw-p99 0.85] [--list]
 
-输入: JPEG / PNG / TIFF (8 / 16 位, sRGB 编码); DNG 与相机 RAW (.dng .cr2 .cr3 .nef .arw .raf .orf .rw2 .pef .srw) 经 rawpy
-(可选依赖) 解成线性 sRGB, 再乘常数使亮度 (BT.709) 的第 99 百分位 = --raw-p99 (默认 0.85, 相当于相机的曝光提升, 不改影调形状;
-同 examples/scenes_fivek.json 的转换)。输出: .jpg / .png (8 位) 或 .png / .tif (16 位, 需要 imageio 或 tifffile)。
+输入 (photo.read_photo): JPEG / PNG / TIFF / WebP (8 / 16 位; 灰度、RGBA、调色板; CMYK 需嵌入 ICC), HEIC / HEIF (pillow-heif),
+DNG 与相机 RAW (rawpy: 线性 ProPhoto → 工作空间, 再乘常数使亮度第 99 百分位 = --raw-p99)。EXIF 方向转正; 嵌入的 ICC
+(Display P3 / Adobe RGB / ProPhoto …) 换到工作空间 (线性 sRGB 原色, 不截断)。
+输出: .jpg / .png / .webp (8 位) 或 .png / .tif (8 / 16 位)。grain 模式写回输入的色彩空间并嵌入它的 ICC (RAW 写 Display P3),
+full 模式写 sRGB; EXIF 保留 (方向置 1, 无缩略图), 透明度在 PNG / TIFF / WebP 里保留, ImageDescription 记录参数。
 结果与 --workers 无关 (逐位相同)。--list 列出可用的胶片、显影液与画幅。
 """
 import argparse
@@ -16,61 +18,40 @@ from pathlib import Path
 
 import numpy as np
 
-RAW_EXT = (".dng", ".cr2", ".cr3", ".nef", ".arw", ".raf", ".orf", ".rw2", ".pef", ".srw", ".raw", ".rwl", ".3fr", ".iiq")
+from .photo import RAW_EXT  # noqa: F401  (T55k 的接口)
 
 
 def read_raw(path, p99=0.85):
-    """相机 RAW / DNG → 线性 sRGB (float64, (h, w, 3))。需要 rawpy。"""
+    """相机 RAW / DNG → 工作空间的线性值 (float64, (h, w, 3); 广色域颜色不截断)。需要 rawpy。"""
+    from .photo import read_raw as _rr
     try:
-        import rawpy
+        return _rr(path, p99).linear
     except ImportError as e:
-        raise SystemExit("读取 RAW / DNG 需要 rawpy: pip install rawpy") from e
-    with rawpy.imread(str(path)) as raw:
-        rgb = raw.postprocess(gamma=(1, 1), no_auto_bright=True, output_bps=16, use_camera_wb=True,
-                              output_color=rawpy.ColorSpace.sRGB, highlight_mode=rawpy.HighlightMode.Blend)
-    lin = rgb.astype(np.float64) / 65535.0
-    if p99:
-        Y = lin @ np.array([0.2126, 0.7152, 0.0722])
-        q = float(np.percentile(Y, 99))
-        if q > 0:
-            lin *= p99 / q
-    return lin
+        raise SystemExit(str(e)) from e
 
 
 def read_input(path, p99=0.85):
-    """路径 → apply_to_image 的输入 (RAW 为线性浮点; 其他为文件路径, 由 load_image 按 sRGB 解码)。"""
+    """路径 → photo.Photo (像素交给 apply_to_image, 不再复制)。读不了时 SystemExit 并说明原因。"""
+    from .photo import read_photo
     p = Path(path)
     if not p.exists():
         raise SystemExit(f"找不到输入文件: {path}")
-    if p.suffix.lower() in RAW_EXT:
-        return read_raw(p, p99)
-    return str(p)
+    try:
+        ph = read_photo(p, p99)
+    except (ImportError, ValueError) as e:
+        raise SystemExit(f"{p.name}: {e}") from e
+    except OSError as e:
+        raise SystemExit(f"{p.name}: 无法读取 ({e})") from e
+    ph.transfer = True
+    return ph
 
 
-def write_output(path, lin, bits=8):
-    from .image import save_image, srgb_encode
-    ext = Path(path).suffix.lower()
-    if bits == 16:
-        if ext not in (".png", ".tif", ".tiff"):
-            raise SystemExit("16 位输出请用 .png 或 .tif")
-        v = np.round(srgb_encode(np.clip(lin, 0, 1)) * 65535).astype(np.uint16)
-        try:
-            import imageio.v3 as iio
-            iio.imwrite(path, v)
-            return
-        except ImportError:
-            pass
-        if ext in (".tif", ".tiff"):
-            try:
-                import tifffile
-                tifffile.imwrite(path, v)
-                return
-            except ImportError:
-                pass
-        raise SystemExit("16 位输出需要 imageio 或 tifffile")
-    if ext not in (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp"):
-        raise SystemExit(f"不认识的输出格式: {ext}")
-    save_image(path, lin, 8)
+def write_output(path, lin, bits=8, photo=None, mode="grain", params=None):
+    from .image import save_image
+    try:
+        save_image(path, lin, bits, photo=photo, mode=mode, params=params)
+    except ValueError as e:
+        raise SystemExit(str(e)) from e
 
 
 def _list():
@@ -117,14 +98,22 @@ def main(argv=None):
     fmt = a.format if a.format in sg.FILM_FORMATS else float(a.format)
     workers = a.workers if a.workers == "auto" else int(a.workers)
     t = time.time()
+    ext = Path(a.output).suffix.lower()
+    if a.bits == 16 and ext not in (".png", ".tif", ".tiff"):
+        raise SystemExit("16 位输出请用 .png 或 .tif")
+    if ext not in (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".bmp"):
+        raise SystemExit(f"不认识的输出格式: {ext} (支持 .jpg .png .tif .webp)")
     src = read_input(a.input, a.raw_p99)
     r = sg.apply_to_image(src, a.film, a.developer, a.grain_scale, fmt, a.output_px, a.mode, a.ev, filter=a.filter,
                           timing=a.timing, seed=a.seed, workers=workers)
-    write_output(a.output, r.linear, a.bits)
+    write_output(a.output, r.linear, a.bits, photo=r.source, mode=r.info.get("mode", a.mode), params=r.params)
     if not a.quiet:
         h, w = r.linear.shape[:2]
-        print(f"{a.output}: {w} × {h}, {r.info.get('film_name', a.film)}, {r.info.get('mode')}, "
-              f"渲染法 {r.info.get('method')}, {time.time() - t:.1f} s", file=sys.stderr)
+        inp = r.info.get("input", {})
+        print(f"{a.output}: {w} × {h}, {r.info.get('film_name', a.film)}, {r.info.get('mode')}, 渲染法 {r.info.get('method')}, "
+              f"输入 {inp.get('space', 'srgb')} {inp.get('bits', '')} 位, {time.time() - t:.1f} s", file=sys.stderr)
+        for n in inp.get("notes", []):
+            print(f"  注: {n}", file=sys.stderr)
     return 0
 
 

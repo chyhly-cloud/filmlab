@@ -81,59 +81,76 @@ def srgb_decode(v):
     return out
 
 
-def load_image(src, encoding="auto"):
-    """路径或数组 → (线性浮点 (h, w, 3) 或 (h, w), 说明)。整数数组 / 文件按 sRGB 编码解码; 浮点数组 encoding="auto" 时当作线性
-    (encoding="srgb" 则先解码)。16 位 PNG / TIFF 经 imageio (可选依赖) 或 Pillow 读入。"""
-    meta = {}
-    if isinstance(src, (str, bytes)) or hasattr(src, "__fspath__"):
-        arr = _read(src)
-        meta["path"] = str(src)
+def _is_path(src):
+    return isinstance(src, (str, bytes)) or hasattr(src, "__fspath__")
+
+
+def _encode_signed(lin):
+    """sRGB 编码的奇延拓 (扩展 sRGB: sign(x)·enc(|x|)); 0–1 内与 srgb_encode 相同。"""
+    out = srgb_encode(np.abs(lin))
+    return np.copysign(out, lin, out=out)
+
+
+def _decode_signed(v):
+    out = srgb_decode(np.abs(v))
+    return np.copysign(out, v, out=out)
+
+
+def load_image(src, encoding="auto", _own=False):
+    """路径 / photo.Photo / 数组 → (线性浮点 (h, w, 3) 或 (h, w), 说明)。
+    文件 (T55l): photo.read_photo —— EXIF 方向转正, ICC / EXIF ColorSpace / nclx 的色彩空间换到工作空间 (线性 sRGB 原色,
+    广色域的颜色不截断), 位深按数据类型, 透明度另存; HEIC (pillow-heif)、16 位 PNG (imagecodecs)、TIFF (tifffile)、RAW (rawpy)。
+    sRGB (或没有配置) 的文件与 T55k 逐位相同。
+    数组: 整数按 sRGB 编码解码 (uint8 → 255, uint16 → 65535; 其他整数类型按最大值猜 8 / 16 位); 浮点 encoding="auto" 时当作
+    线性 (encoding="srgb" 则先解码)。"""
+    from .photo import Photo, read_photo
+    if _is_path(src):
+        src, _own = read_photo(src), True
+    if isinstance(src, Photo):                                  # 调用者自己的 Photo: 复制 (之后的步骤会原位改写), 除非 transfer
+        if src.linear is None:
+            raise ValueError("这个 Photo 的像素已经交给过 apply_to_image (transfer=True)")
+        lin, meta = (src.linear if (_own or src.transfer) else src.linear.copy()), src.meta()
+        if src.transfer:
+            src.linear = None
     else:
+        meta = {}
         arr = np.asarray(src)
-    if arr.ndim == 3 and arr.shape[2] == 4:
-        arr = arr[..., :3]
-    if arr.ndim == 3 and arr.shape[2] == 1:
-        arr = arr[..., 0]
-    if arr.dtype.kind in "ui":
-        mx = 65535.0 if arr.dtype.itemsize >= 2 and arr.max() > 255 else 255.0
-        meta.update(bits=16 if mx > 255 else 8, encoding="srgb")
-        lin = srgb_decode(arr.astype(np.float64) / mx)
-    else:
-        a = arr.astype(np.float64)
-        if encoding == "srgb":
-            lin = srgb_decode(a); meta["encoding"] = "srgb"
+        if arr.ndim == 3 and arr.shape[2] == 4:
+            arr = arr[..., :3]
+        if arr.ndim == 3 and arr.shape[2] == 1:
+            arr = arr[..., 0]
+        if arr.dtype.kind in "ui":
+            if arr.dtype == np.uint8 or arr.dtype == np.uint16:       # T55l: 按数据类型 (暗的 16 位图不再被当成 8 位)
+                mx = 255.0 if arr.dtype == np.uint8 else 65535.0
+            else:
+                mx = 65535.0 if arr.dtype.itemsize >= 2 and arr.max() > 255 else 255.0
+            meta.update(bits=16 if mx > 255 else 8, encoding="srgb")
+            lin = srgb_decode(arr.astype(np.float64) / mx)
         else:
-            lin = a; meta["encoding"] = "linear"
+            a = arr.astype(np.float64)
+            if encoding == "srgb":
+                lin = srgb_decode(a); meta["encoding"] = "srgb"
+            else:
+                lin = a; meta["encoding"] = "linear"
     if lin.ndim == 3 and np.allclose(lin[..., 0], lin[..., 1]) and np.allclose(lin[..., 1], lin[..., 2]):
         meta["mono_content"] = True
     meta["mono"] = lin.ndim == 2
     return lin, meta
 
 
-def _read(p):
-    try:
-        import imageio.v3 as iio
-        return np.asarray(iio.imread(p))
-    except ImportError:
+def save_image(path, lin, bits=8, photo=None, mode="grain", params=None):
+    """线性 → 文件。photo = None (默认): sRGB 编码, 8 位 JPEG / PNG (Pillow, 与 T55k 相同), 16 位 PNG / TIFF。
+    photo (T55l, photo.Photo): 按输入的色彩空间 / ICC / EXIF / 透明度写回 (photo.write_photo; grain 模式写回输入的空间,
+    full 模式写 sRGB)。params: 记录到 ImageDescription 的参数。"""
+    if photo is None and params is None and bits == 8:
+        v = srgb_encode(np.clip(lin, 0, 1))
         from PIL import Image
-        return np.asarray(Image.open(p))
-
-
-def save_image(path, lin, bits=8):
-    """线性 → sRGB 编码写文件 (8 位 JPEG / PNG, 16 位 PNG / TIFF)。"""
-    v = srgb_encode(np.clip(lin, 0, 1))
-    if bits == 16:
-        a = np.round(v * 65535).astype(np.uint16)
-        try:
-            import imageio.v3 as iio
-            iio.imwrite(path, a)
-            return
-        except ImportError:
-            pass
-    from PIL import Image
-    a = np.round(v * 255).astype(np.uint8)
-    kw = dict(quality=95) if str(path).lower().endswith((".jpg", ".jpeg")) else {}
-    Image.fromarray(a).save(path, **kw)
+        a = np.round(v * 255).astype(np.uint8)
+        kw = dict(quality=95) if str(path).lower().endswith((".jpg", ".jpeg")) else {}
+        Image.fromarray(a).save(path, **kw)
+        return
+    from .photo import write_photo
+    write_photo(path, lin, photo, bits, mode, params)
 
 
 def resize_long(lin, long_px):
@@ -433,13 +450,21 @@ class GrainImage:
     linear: np.ndarray          # 线性 sRGB 输出 (h, w, 3) 或 (h, w)
     info: dict = field(default_factory=dict)
     render: object = None       # render.RenderResult (底片面)
+    source: object = None       # T55l: 输入文件的 photo.Photo (不含像素): 色彩空间、ICC、EXIF、透明度; 数组输入为 None
+    params: dict = None         # T55l: apply_to_image 的参数 (写进输出文件的说明)
 
     @property
     def encoded(self):
+        """sRGB 编码 (0–1)。广色域输入的 sRGB 之外的颜色在这里被截断; 文件请用 save (写回输入的色彩空间)。"""
         return srgb_encode(np.clip(self.linear, 0, 1))
 
     def save(self, path, bits=8):
-        save_image(path, self.linear, bits)
+        """写文件。数组输入: sRGB (同 T55k)。文件输入 (T55l): grain 模式写回输入的色彩空间并嵌入它的 ICC, full 模式写 sRGB;
+        EXIF 保留 (方向置 1), 透明度在 PNG / TIFF / WebP 里保留, ImageDescription 记录参数。"""
+        if self.source is None:
+            save_image(path, self.linear, bits)
+        else:
+            save_image(path, self.linear, bits, photo=self.source, mode=self.info.get("mode", "grain"), params=self.params)
 
 
 @dataclass
@@ -452,12 +477,18 @@ class Exposure:
     format: object
     mono_input: bool
     info: dict
+    source: object = None       # T55l: 输入文件的 photo.Photo (不含像素)
+    gamut: np.ndarray = None    # T55l: 工作空间 → 照片自己色彩空间的线性矩阵 (广色域输入; None = sRGB, 原路径)
 
 
 def expose(image, film="kodak_trix_400", developer=None, grain_scale=1.0, format="35mm", output_px=None, exposure_ev=0.0,
            metering="fixed", filter=None, filter_compensate=True, encoding="auto"):
     """步骤 0–2: 读入、几何、曝光 (见模块说明)。"""
-    lin, meta = load_image(image, encoding)
+    from .photo import Photo, read_photo
+    photo = read_photo(image) if _is_path(image) else image if isinstance(image, Photo) else None
+    lin, meta = load_image(photo if photo is not None else image, encoding, _own=_is_path(image))
+    source = photo.without_pixels() if photo is not None else None
+    del photo
     if output_px is not None and output_px != max(lin.shape[:2]):
         lin = resize_long(lin, int(output_px))
     mono_in = lin.ndim == 2
@@ -490,7 +521,8 @@ def expose(image, film="kodak_trix_400", developer=None, grain_scale=1.0, format
     info = dict(film=f.key, film_name=f.name, developer=em.developer.key, grain_scale=em.grain_scale, format=format,
                 px_um=px_um, shape=(h, w), exposure_ev=exposure_ev, metering=metering, metering_key=key, H_grey_lux_s=H_grey,
                 filter=rinfo, emulsion=em.describe(), mono_input=mono_in, input=meta)
-    return Exposure(rgb, H, px_um, em, format, mono_in, info)
+    gamut = source.output_matrix("grain") if (source is not None and source.wide and not mono_in) else None
+    return Exposure(rgb, H, px_um, em, format, mono_in, info, source, gamut)
 
 
 def finish(ex, rr, mode="grain", scanner_key=None):
@@ -734,7 +766,19 @@ def finish_lab(ex, rr, aux=None, mode="grain", lab="rpl_noritsu", timing="auto",
     if mode != "grain":
         raise ValueError("mode: 'grain' / 'full'")
     # grain 模式作用在照片显示出来的样子上: 线性值 > 1 (HDR 输入) 显示为白, 按 1 处理 (否则中性限制会把 HDR 高光压暗、改变影调)
-    if release:                                                          # T55k: ex.rgb 是 load_image 自己的副本, 原位截断 (同一结果)
+    G = ex.gamut
+    if G is not None:
+        # T55l: 广色域照片 (Display P3 / Adobe RGB / ProPhoto / RAW): 显示出来的样子 = 照片自己色彩空间里截到 0–1;
+        # 工作空间 (线性 sRGB 原色) 里这些颜色可以 < 0 或 > 1, 原样保留 (颗粒因子逐通道乘上去, 写文件时回到照片的空间)
+        Gi = np.linalg.inv(G)
+        if not release:
+            rgb = rgb.copy()
+        for r0 in range(0, h, EXPOSE_ROWS):                              # 按行条原位 (内存)
+            x = rgb[r0:r0 + EXPOSE_ROWS] @ G.T
+            np.clip(x, 0.0, 1.0, out=x)
+            rgb[r0:r0 + EXPOSE_ROWS] = x @ Gi.T
+        del x
+    elif release:                                                        # T55k: ex.rgb 是 load_image 自己的副本, 原位截断 (同一结果)
         rgb = np.clip(rgb, 0.0, 1.0, out=rgb)
     else:
         rgb = np.clip(rgb, 0.0, 1.0)
@@ -756,11 +800,15 @@ def finish_lab(ex, rr, aux=None, mode="grain", lab="rpl_noritsu", timing="auto",
             # T55j: 起伏 δ 属于底片 (该片自己的光谱曝光、该片的 D̄); 印片的传递属于这一点在相纸上的位置 —— grain 模式里就是
             # 照片显示出来的影调: u_p = T⁻¹(照片码值) (彩色每通道, 黑白用 BT.709 亮度)。该片印出的影调与照片相同时与 T55d 逐点相同。
             if f.is_bw:
-                code = 255.0 * srgb_encode(rgb @ LUMA_709)
+                Yd = rgb @ LUMA_709
+                code = 255.0 * srgb_encode(Yd if G is None else np.minimum(Yd, 1.0))
+                del Yd
                 up = T[0].u_of(code)[..., None]
                 del code
-            else:                                                        # T55k: 每通道用到时再算 (同一逐元素运算), 不存三层
+            elif G is None:                                              # T55k: 每通道用到时再算 (同一逐元素运算), 不存三层
                 up = _LazyU(lambda c, T=T, rgb=rgb: T[c].u_of(255.0 * srgb_encode(rgb[..., c])))
+            else:                                                        # T55l: sRGB 之外的通道在色域边界上取印片位置
+                up = _LazyU(lambda c, T=T, rgb=rgb: T[c].u_of(255.0 * srgb_encode(np.minimum(rgb[..., c], 1.0))))
         elif print_position == "film":                                    # T55d: 该片自己印出的位置 (只为对照)
             up = Dm - m[None, None, :]
         else:
@@ -817,7 +865,7 @@ def finish_lab(ex, rr, aux=None, mode="grain", lab="rpl_noritsu", timing="auto",
                 o = rgb; o *= k[..., None]; rgb = None; ex.rgb = None
             else:
                 o = rgb * k[..., None]
-            mx = o.max(-1)
+            mx = o.max(-1) if G is None else (o @ G.T).max(-1)            # T55l: 广色域照片在它自己的空间里判断超白
             over = mx > 1.0
             if over.any():
                 t = np.clip((1.0 - Yp[over]) / np.maximum(mx[over] - Yp[over], EPS), 0.0, 1.0)
@@ -831,16 +879,18 @@ def finish_lab(ex, rr, aux=None, mode="grain", lab="rpl_noritsu", timing="auto",
         del fac
     if sc is not None and not f.is_bw:                                   # 彩色: 冲印店软件作用于编码后的差 (亮度 USM / 色度降噪)
         del delta
-        ev = srgb_encode(rgb)
+        enc, dec_ = (srgb_encode, srgb_decode) if G is None else (_encode_signed, _decode_signed)   # T55l: 广色域的负分量保留符号
+        ev = enc(rgb)
         if release:
             rgb = None; ex.rgb = None
-        d = srgb_encode(o); del o
+        d = enc(o); del o
         d -= ev                                                          # T55k: 原位 (同一逐元素运算)
         box = [d]; del d
         d = _software_consume(box, sc, mono=False, ccd_axis=ccd)
         d += ev; del ev
-        np.clip(d, 0.0, 1.0, out=d)
-        o = srgb_decode(d); del d
+        if G is None:                                                    # 广色域: 截断在写文件时于照片自己的空间里做
+            np.clip(d, 0.0, 1.0, out=d)
+        o = dec_(d); del d
     res = o[..., 0] if (ex.mono_input and layers == 1) else o
     return res, info
 
@@ -953,4 +1003,6 @@ def apply_to_image(image, film="kodak_trix_400", developer=None, grain_scale=1.0
                                 print_position="film" if grain_density == "film_print" else "photo")
     info = dict(ex.info, **info2)
     info["seconds"] = dict(exposure=t1 - t0, grain=t2 - t1, finish=time.time() - t2, total=time.time() - t0)
-    return GrainImage(res, info, rr if keep_render else None)
+    params = dict(film=ex.info["film"], developer=ex.info["developer"], grain_scale=grain_scale, format=format, mode=mode,
+                  filter=filter, exposure_ev=exposure_ev, seed=seed, output_px=output_px, lab=lab, scanner=scanner, timing=timing)
+    return GrainImage(res, info, rr if keep_render else None, ex.source, params)

@@ -1642,3 +1642,178 @@ T55i 提交；T55j（上面三项）随后开始。
   - CLI 的 4 个测试通过。
 - **24 MP ≤ 2 GB 没达到（Tri-X 3.4 GB、Portra 4.3 GB）。** 剩下的占用来自整幅的色度模糊与 `_mean_fix` 分档，这两步要压内存就得引入近似，结果不再逐位一致。目前不做，记为已知限制。
 - **Portra 慢在逐晶体随机抽样。** 抽样顺序决定结果，所以只能并行，不能换算法。
+
+## T55l：真实照片的读写——方向、色彩配置、HEIC、位深、元数据（Claude）
+
+### l.0 结论
+
+- 手机 / 相机照片现在按它们自己的方向与颜色读入，输出写回同一色彩空间（grain 模式）并保留 EXIF 与 ICC。新模块 `silvergrain/photo.py`，`load_image` / `save_image` / 命令行都经过它。
+- **sRGB 输入逐位不变**：
+  - T55k 的 8 种情形（花，数组输入）与 274c673 / 1a7b683 的参考输出 8/8 `np.array_equal`；
+  - view9 的 4 张整图（花 Tri-X grain、花 Portra grain、人像 Portra full、天际线 Tri-X full）重画后 JPEG 逐字节相同；
+  - 带或不带 sRGB ICC 的 sRGB 文件走原路径（测试 `test_srgb_file_bit_identical_to_old_path`）。
+- **sRGB 之外的颜色不截断**：工作空间是线性 sRGB 原色（与 spectra.py 同一定义），广色域颜色在里面是负值或 > 1 的分量，原样送进 Jakob–Hanika 上采样（查找表按色度 xy 覆盖整个光谱轨迹）。上采样光谱的颜色与目标差 ΔE2000 ≤ 0.4；截到 sRGB 会差 1.8（P3 内）到 7（P3 外），最大 14（l.3）。
+- **输出空间**：grain 模式写回输入的空间并嵌入同一份 ICC；full 模式写 sRGB（输入带配置时嵌入 sRGB 配置）；RAW 的 grain 模式写 Display P3。
+- **50 MP**：8700 × 5764 的 Display P3 JPEG，Portra grain 145 s、峰值 7.45 GB（同尺寸 sRGB 6.99 GB，Tri-X 5.62 GB），在 9 GB 限制内（l.5）。
+
+### l.1 原来坏在哪里（1a7b683 的 `load_image` / `save_image`，同一批合成文件；`scratchpad/t55l/w/evid.py`）
+
+合成文件由花的 FiveK DNG 经 LibRaw 线性 ProPhoto 解出（含 28% sRGB 之外的像素：红花），只在 scratchpad。ΔE2000 相对于 "该空间里可显示的真值"。
+
+| 问题 | 证据（旧 → 新） |
+|---|---|
+| EXIF 方向被忽略 | 方向 6 的 JPEG（sRGB 与 P3）读成 1800 × 1200（侧躺）→ 1200 × 1800 |
+| ICC 被忽略（全部按 sRGB 解码） | Display P3 JPEG ΔE 平均 2.8–3.0（sRGB 之外的像素 3.7–3.9）→ 0.8–1.1（JPEG 本身的误差，与 sRGB JPEG 的 0.96 同级）；16 位 P3 PNG 2.82 → 0.001；Adobe RGB 2.94 → 1.08；ProPhoto 16 位 TIFF 10.05 → 0.001 |
+| 没有 ICC 的 Adobe RGB（EXIF ColorSpace = 未校准 + 互操作 R03） | 同上 2.94 → 1.08 |
+| HEIC | 只有装了 pillow-heif 时 imageio 才能读，且颜色同样被忽略（ΔE 2.96）→ 0.79；10 位 HEIC 0.70 |
+| 16 位彩色 PNG 被读成 8 位 | Pillow 只取高字节：G 通道 213 个不同码值 → 51049 个；ΔE 0.17 → 0.0006 |
+| 暗的 16 位图 | 16 位彩色 PNG（最大值 212）整幅读成 0（同上的截断）；16 位灰度 PNG（Pillow 读对了数据）按 "最大值 ≤ 255 就是 8 位" 当成 8 位：平均亮度 1294 倍 → 1.000 倍 |
+| 16 位 PNG 写不出 | `save_image(..., bits=16)` 写 `.png`：imageio / Pillow 报 `TypeError: Cannot handle this data type (1, 1, 3), <u2` → 自带的 16 位 PNG 写入器 |
+| 灰度 + 透明 | 读成 (h, w, 2) 的数组，后面当作两通道 → 灰度 + 单独的透明度 |
+| RGBA | 透明度被丢掉 → 在 PNG / TIFF / WebP 里写回 |
+| CMYK JPEG（没有 ICC） | 前三个墨水通道当作 RGB（平均 0.46 vs 正确 0.16）→ 明确报错 |
+| 元数据 | 输出没有 EXIF、没有 ICC → EXIF 原样（方向 1、无缩略图、ColorSpace 与尺寸更新）、ICC、ImageDescription 记录参数 |
+| RAW | LibRaw 直接输出 sRGB：花的 5.7% 像素被截到 sRGB 边界 → 线性 ProPhoto 解出再换到工作空间（LibRaw 自己的矩阵之逆；色域内与 sRGB 输出差 ≤ 3e-5，即 16 位舍入） |
+
+调色板 PNG、8 位灰度、16 位灰度、sRGB JPEG 旧代码本来就对，新代码结果相同。
+
+### l.2 改了什么
+
+1. **`silvergrain/photo.py`（新）**：
+   - `read_photo(path)` → `Photo`（工作空间的线性值、色彩空间、ICC、每通道 TRC、源 → 工作矩阵、透明度、EXIF、位深、原方向、说明）；
+   - 解码：JPEG / PNG / WebP / 调色板 / CMYK 经 Pillow，16 位 PNG 经 imagecodecs，TIFF 经 tifffile，HEIC / HEIF 经 pillow-heif（10 / 12 位按 `bit_depth` 还原），RAW 经 rawpy；位深只看数据类型与文件头；
+   - ICC：自己解析 v2 / v4 的矩阵 / TRC 型配置（`curv` 表、gamma、`para` 0–4 型），浮点计算，不经过 8 位；与 sRGB 等价的配置（着色剂差 < 3e-3、TRC 差 < 半个 8 位码值）走原路径；LUT 型 RGB 配置与 CMYK 经 littlecms 转 sRGB（8 位，相对色度 + 黑点补偿）；
+   - 没有 ICC：EXIF ColorSpace = 0xFFFF + 互操作索引 R03 → Adobe RGB；HEIF nclx 原色 12 → Display P3、9 → Rec. 2020；PQ / HLG 的 HEIF 报错；
+   - 方向：8 种 EXIF 方向（与 `ImageOps.exif_transpose` 逐像素相同）；HEIF 的旋转由 libheif 完成，EXIF 方向不再作用；
+   - `write_photo`：工作空间 → 输出空间（按行条），JPEG / PNG / WebP 用 Pillow，16 位 PNG 用自带写入器（iCCP、eXIf、tEXt），TIFF 用 tifffile（ICC 34675、ImageDescription、Software、相机信息；EXIF / GPS 子 IFD 追加在文件尾再改指针，因为 tifffile 不写 34665 / 34853）；JPEG 的 EXIF 超过 64 KB 时去掉厂商备注；
+   - `make_icc`：生成 ICC v4.3 显示器配置（sRGB、Display P3、Adobe RGB、ProPhoto、Rec. 2020，或任意 TRC 的灰度配置），用于 RAW 的 P3 输出、full 模式的 sRGB 输出与测试。littlecms 用它转换，与本模块的浮点换算在色域内差 ≤ 0.6 个码值（lcms 的整数舍入）。
+2. **`image.py`**：
+   - `load_image` 接受路径 / `Photo` / 数组；整数数组也按数据类型定位深；
+   - `expose` 记下输入的 `Photo`（不含像素）与 `gamut`（工作 → 照片空间的矩阵，只在广色域输入时）；
+   - `finish_lab` 的 grain 模式（只在 `gamut` 不为空时不同）：照片 "显示出来的样子" 在它自己的空间里截到 0–1（不是在 sRGB 里）；印片位置用截到 1 的通道；黑白的超白去饱和在照片的空间里判断；彩色冲印店软件的编码差用扩展 sRGB（`sign(x)·enc(|x|)`），截断留到写文件时在照片的空间里做；
+   - `GrainImage.source` / `params`，`save` 写回输入的空间与元数据；`save_image(..., photo=, mode=, params=)`。
+3. **命令行**：输入经 `read_photo`（像素直接交给 `apply_to_image`，不复制），输出经 `write_photo`；打印读入的空间、位深与做过的转换；`.webp` 输出；错误（缺依赖、CMYK 无 ICC、16 位 JPEG）给出说明后退出。
+4. **依赖**：`pyproject.toml` 的可选依赖改为 `image = [pillow, tifffile, imagecodecs]`、`heif = [pillow-heif]`、`raw = [rawpy]`。本机装了 pillow-heif 1.8.1（1.9 要求 Pillow 13；装过一次 Pillow 13 后立刻装回 12.3.0，`pip check` 无冲突）与 imagecodecs 2026.11.11。
+
+### l.3 sRGB 之外的颜色怎么进胶片（`scratchpad/t55l/w/jh_gamut.py`）
+
+- **做法**：不截断、不做色域映射，也不需要更宽的表：Jakob–Hanika 表本来就按 (x, y, Y) 覆盖整个光谱轨迹（`tools/build_upsampling.py`），工作空间里的负分量经 RGB → XYZ 变成正确的色度。
+- **物理理由**：照片只记录了三个数，即颜色。上采样从颜色选出最平滑的、物理上可实现的反射光谱。截断会先把颜色本身改掉，再挑光谱。
+- **检验**：630 条合成反射光谱（长通 / 短通 S 形边、高斯带，3 档反射率，另加 ColorChecker 24），D65 下的颜色分为 sRGB 内 394、只在 P3 内 125、P3 外 111 条。
+
+| | sRGB 内 | 只在 P3 内 | P3 外 |
+|---|---|---|---|
+| 上采样光谱的颜色 vs 目标，ΔE2000 平均 / 最大：不截断 | 0.05 / 0.3 | 0.04 / 0.22 | 0.06 / 0.39 |
+| 同上：截到 sRGB | 0.05 / 0.3 | 1.84 / 4.76 | 7.07 / 14.35 |
+| Tri-X 全色曝光误差（档，平均；平滑光谱）：不截断 / 截断 | 0.076 / 0.076 | 0.054 / 0.072 | 0.098 / 0.219 |
+| Portra 400 R / G / B 层：不截断 | 0.17 / 0.06 / 0.18 | 0.24 / 0.03 / 0.21 | 0.55 / 0.04 / 0.12 |
+| Portra 400 R / G / B 层：截断 | 同上 | 0.27 / 0.04 / 0.18 | 0.70 / 0.08 / 0.21 |
+| Velvia 100 R / G / B 层：不截断 | 0.25 / 0.05 / 0.04 | 0.36 / 0.05 / 0.05 | 0.79 / 0.09 / 0.03 |
+| Velvia 100 R / G / B 层：截断 | 同上 | 0.35 / 0.08 / 0.12 | 0.65 / 0.30 / 0.06 |
+
+- "胶片曝光误差" = |log2(上采样光谱的层曝光 / 真光谱的层曝光)|。它主要是同色异谱：三个数定不了光谱，sRGB 内的颜色已经有 0.08–0.25 档。
+- 不截断时颜色对（ΔE < 0.4），黑白全色片的误差更小；彩色片各层有好有坏：
+  - Velvia 的 R 层在 P3 外的深红上，不截断更差（0.79 vs 0.65 档）；
+  - Velvia 的 G、B 层，以及 Portra 的各层，不截断大多更好。
+- 以上都在同色异谱的误差范围内。我选不截断：它是唯一保持照片颜色的做法，截断的结果也没有系统地更好。
+
+### l.4 测试（`silvergrain/tests/test_sg_photo.py` 新，42 项；`test_sg_cli.py` 加 1 项、改 1 项）
+
+- **ICC**：5 个空间生成 → 解析 → 识别；littlecms 内置的 sRGB 配置走原路径；P3 / Adobe / ProPhoto 的换算与 littlecms 差 ≤ 1 码值。
+- **方向**：8 种方向与 `ImageOps.exif_transpose` 逐像素相同；方向 6 的 JPEG 输出是正的，方向 = 1。
+- **sRGB 原路径逐位相同**：带 / 不带 sRGB ICC 的文件，`load_image` 与 `apply_to_image` 都与数组输入逐位相同。
+- **P3**：
+  - P3 文件与它换到 sRGB 的文件解码后差 < 1e-4（两种 16 位量化之差）；
+  - **grain 模式**：P3 文件与 "换到 sRGB（工作空间）的同一张照片" 的输出差 < 1e-9（Tri-X grain、Portra grain、Portra full）；
+  - Tri-X 的 P3 文件与 sRGB 文件（各自量化）逐像素差 < 2e-3、平均 < 5e-5；
+  - sRGB 之外的 P3 红经 Portra grain 写回 P3，平均颜色 = 输入（G、B 差 < 0.003；截到 sRGB 会差 0.009 以上）；
+  - full 模式写 sRGB 并嵌入 sRGB 配置。
+  - 为什么用 "同一张照片的工作空间数组" 作为对照：染料云每个条带的随机数用量取决于像素值（二项 / 伽马抽样是拒绝采样），两个文件差一个 16 位量化（4e-5）就足以让 Portra 的颗粒换一个实现（统计相同，逐像素不同；scratchpad `p3eq2.py`：平均 |Δ| 0.056）。所以 "颜色空间之外没有差别" 要在同一工作空间输入上比较。
+  - 黑白（closed_form 的噪声场固定）可以直接比两个文件。差别只在超白去饱和的像素上：例如 P3 的橙，在 sRGB 里 R > 1 被去饱和，在 P3 里放得下。
+- **Adobe RGB**：经 EXIF R03 识别；ProPhoto 16 位 TIFF。
+- **位深**：暗的 16 位灰度 / 彩色 PNG、uint16 数组；16 位 PNG 往返逐位相同。
+- **透明度**：RGBA / LA 在 PNG、TIFF 输出里透明度逐位保留，JPEG 只写颜色；调色板；CMYK 无 ICC 报错。
+- **元数据**（JPEG / PNG 8 / PNG 16 / TIFF 8 / TIFF 16）：P3 ICC、方向 1、Make / Model、曝光时间、ISO、ColorSpace、参数说明。另用 exifread 与 tifffile 独立读过。
+- **HEIC**：P3 HEIC 读入；没有 pillow-heif 时的提示。
+- **RAW**：ProPhoto → 工作空间（rawpy 替身）。
+- **命令行**：方向 6 的 P3 手机 JPEG → 输出正、P3 ICC、EXIF 与参数说明；16 位 JPEG 报错。
+
+### l.5 稳健性扫描（命令行，4 核，`ulimit -v 9 GB`；`scratchpad/t55l/w/sweep.py`、`sweep.jsonl`，100% 局部 `scratchpad/t55l/sheets/`）
+
+输入都由 FiveK 三张（数组）与花的 DNG 合成，只在 scratchpad。网上真实的 CC 手机照片没能可靠取到：Wikimedia Commons 的 API 限流（"too many requests"），所以按任务要求改用合成文件。合成的 "手机照片" 是 Display P3 ICC + EXIF 方向 6 + 相机 EXIF，颜色来自 DNG 的真实广色域。
+
+| 情形 | 输入 | 胶片 | 时间 | 峰值内存 | 输出 | 读入 |
+|---|---|---|---|---|---|---|
+| 小图 | 640 × 427 JPEG | Tri-X / Portra | 3.3 / 13.6 s | 0.47 / 0.99 GB | 640 × 427 | sRGB 8 位 |
+| 很暗（人像 / 40） | 3522 × 2348 | Tri-X / Portra | 47.2 / 64.4 s | 1.54 / 2.88 GB | 同 | sRGB |
+| 很亮（人像 × 6） | 3522 × 2348 | Tri-X / Portra full | 18.0 / 66.0 s | 1.54 / 2.98 GB | 同 | sRGB |
+| HDR 式（天际线 × 4，大片过曝） | 4386 × 2920 | Tri-X / Portra | 17.7 / 79.2 s | 1.62 / 2.96 GB | 同 | sRGB |
+| 重压缩 JPEG（q = 12） | 4386 × 2920 | Tri-X / Portra | 24.4 / 77.2 s | 1.64 / 3.22 GB | 同 | sRGB |
+| 黑白 JPEG（灰度）/（RGB 存的黑白） | 3522 × 2348 | Tri-X、Portra / Tri-X | 30.7、74.1 / 27.3 s | 1.54、2.96 / 1.54 GB | 灰度 / RGB | sRGB 灰度 / sRGB |
+| 手机 P3 + 方向 6 | 2014 × 3040 存储 | Portra / Tri-X / Portra full | 70.0 / 19.8 / 65.2 s | 2.81 / 1.48 / 2.99 GB | 3040 × 2014（转正） | Display P3 |
+| 手机 HEIC（P3） | 3040 × 2014 | Portra | 70.6 s | 2.90 GB | JPEG，P3 | Display P3 |
+| ProPhoto 16 位 TIFF（LZW） | 1800 × 1200 | Portra，16 位 TIFF | 61.8 s | 2.92 GB | ProPhoto ICC | ProPhoto 16 位 |
+| RGBA PNG / 暗的 16 位 PNG | 1800 × 1200 | Tri-X | 19.3 / 14.1 s | 1.40 / 1.39 GB | 透明度保留 / 16 位 | sRGB 8 / 16 位 |
+| RAW（花 DNG） | 3040 × 2014 | Portra | 68.0 s | 2.93 GB | JPEG，Display P3 | RAW |
+| 50 MP sRGB JPEG | 8700 × 5764 | Tri-X / Portra | 48.3 / 138.8 s | 5.62 / 6.99 GB | 同 | sRGB |
+| 50 MP P3 JPEG | 8700 × 5764 | Portra | 145.4 s | 7.45 GB | 同，P3 | Display P3 |
+
+- 很暗的照片 Tri-X 比很亮的慢（47 s vs 18 s）。暗部跨过更多曝光档，closed_form 每条要相关的档更多。结果正确，只是慢。
+- **100% 看到的**（都不是 T55l 引入的，sRGB 路径与 T55k 逐位相同）：
+  - **HDR 式过曝的纯白（码值 255）上有暗的颗粒点（Tri-X grain）**：白区 4.1% 的像素低于 240，最暗 219。
+    - grain 模式把 255 放在冲印店影调表的白端，那里的斜率不是 0。
+    - 真实相纸上纸白处几乎看不到颗粒，所以这可能偏强。
+    - 要改就要改 T55j 的印片位置在表外的处理，会改变 sRGB 输出，本任务没有做，记为待议。
+  - **很亮的照片用 full 模式**：auto 定光把整帧平均印成中灰，过曝的白变成浅灰。这是冲印店自动定光的正常结果，`--timing fixed` 保留曝光。
+  - **重压缩 JPEG**：8 × 8 方块照旧可见，颗粒不掩盖它们。
+  - **P3 黄花**：100% 看起来比输入暗、偏橄榄。这是颗粒的纹理，平均值相同：局部 RGB 0.5103 / 0.3591 / 0.0085 → 0.5110 / 0.3601 / 0.0087。
+- **内存**：50 MP 的 Portra 7.0 GB（P3 多 0.46 GB：照片空间的截断与写出按行条，但仍有一份工作空间数组）。在 9 GB 限制内；8 GB 内存的机器会用到交换区。照片网格上的 float64 数组是 T55k 已知的下限（k.4）。
+
+### l.6 没有做的
+
+- **写 HEIC**：按要求不做，HEIC 输入默认写 JPEG（或 TIFF），嵌入 ICC。
+- **CMYK 带 ICC**：走 littlecms 的代码路径。本机没有 CMYK 配置文件，网上取也不可靠，所以只测了无 ICC 时的报错；带 ICC 的 CMYK 没有实测。
+- **LUT 型 RGB 配置**：经 littlecms 转 8 位 sRGB，输出写 sRGB（不写回原配置）。16 位的 LUT 型配置按 sRGB 解码并在说明里注明。
+- **HDR（PQ / HLG）HEIF、iPhone 的增益图**：只读 SDR 基础图像；PQ / HLG 报错。
+- **真实的 CC 手机照片**：见 l.5。
+- **染料云对输入的微小变化不稳定**：随机数用量随像素值变，见 l.4。改成计数器式随机数会改变所有输出，没有做。
+- **纯白上的颗粒**：见 l.5，待议。
+
+### l.7 文件
+
+- **新**：`silvergrain/photo.py`、`silvergrain/tests/test_sg_photo.py`。
+- **改**：
+  - `silvergrain/image.py`：`load_image` / `save_image` / `expose` / `finish_lab` 的 grain 模式（广色域）/ `GrainImage` / `apply_to_image` 的 `params`；
+  - `silvergrain/__main__.py`；
+  - `silvergrain/__init__.py`：导出 `Photo` / `read_photo` / `write_photo`；
+  - `silvergrain/pyproject.toml`；
+  - `silvergrain/README.md`：2.1 节；
+  - `silvergrain/tests/test_sg_cli.py`。
+- **scratchpad**（`t55l/`）：
+  - `w/`：mkfix.py、evid.py、evid_old/new.json、jh_gamut.py / .json、p3eq*.py、sweep.py、sweep.jsonl、sheets.py、v9chk.py；
+  - `fix/`、`sweep_in/`、`sweep_out/`、`sheets/`；`ref/`（1a7b683 的代码副本）。
+
+### l.8 测试与逐位检验
+
+- `pytest -m "not slow" tests silvergrain/tests`：676 项通过，1 项失败（已知的 `test_t53_closed_form_identical`，numpy 版本，差 1.4e-17）。
+- filmlab 未改（`git diff -- filmlab` 为空），`tests/test_t55_silvergrain.py` 的逐位检验通过。
+- sRGB 路径逐位不变：T55k 的 8 种情形 8/8 `np.array_equal`（`scratchpad/t55l/w/cmp_new.log`）；view9 的 4 张整图 JPEG 逐字节相同（`v9chk.log`）。
+
+## 负责人结论（T55l）
+
+接受。
+
+- **sRGB 输入完全不变：** 8 个 T55k 情况逐位一致，view9 的 JPEG 字节一致。
+- **对真实文件，修掉的都是会直接出错的问题：**
+  - EXIF 方向；
+  - P3 / Adobe RGB / ProPhoto 的色彩空间（ΔE 2.8–10 → 压缩或量化误差的水平）；
+  - 16 位 PNG 被当成 8 位，暗的 16 位图全黑或亮 1294 倍；
+  - HEIC；
+  - alpha 和 CMYK；
+  - EXIF / ICC 的保留。
+- **色域外颜色不裁剪，直接交给胶片光谱曝光。** 理由：上采样表覆盖整个可见色域，裁剪会改变颜色本身（P3 内平均 ΔE 1.8，P3 外最高 14）。Velvia 红层在 P3 外的深红上略差（0.79 vs 0.65 档），记录在案。
+- **我看过 100% 放大图。** 合成的 P3 + 方向 6 手机照片下，Portra 的暗部、亮部和饱和色都正常。
+- **新发现的问题：** 照片里完全过曝（码值 255）的地方，Tri-X 只加颗粒时会出现暗颗粒点，4.1% 的像素低于码值 240。
+  - 原因：码值 255 只说明“至少这么亮”。T⁻¹(255) 取的是冲印店影调刚好到白的那一点，于是 δ 只能往暗的方向表现出来。
+  - 真实相纸在纸白附近几乎看不到颗粒，所以这一处不符合物理。
+  - 下一步 T55m 修：被截断的像素，照片位置没有信息，改用该片自己的印片位置（两者取更亮的一侧）。这只改码值 255（与 0）的像素。
