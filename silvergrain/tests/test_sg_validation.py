@@ -209,3 +209,18 @@ def test_t55m_colour_toe_shape():
             assert x["plateau_over_peak"] > 0.75, (mk, ch)
             assert all(x["pass"].values()), (mk, ch)
     assert c["band"]["plateau_over_peak"][1] <= 0.81
+
+
+def test_t55n_highlight_reference_is_numbers_only():
+    """T55n: 留出读数只存数字; 真实 Tri-X 近纸白的颗粒随肩部收小, RPL 黑白帧里没有平均码值 ≥ 250 的均匀块。"""
+    from silvergrain.validation.refdata import load
+    from silvergrain.validation.t55n_highlight import TOL
+    d = load("t55n_highlight_reference.json")
+    assert d["zip"].startswith("https://") and TOL["sigma_shape"] == 1.5
+    tx = {b["lo"]: b for b in d["grain"]["6_KODAK400TX/Y"]}
+    assert tx[210]["s_px"] / tx[245]["s_px"] > 3.5 and 250 not in tx
+    assert d["whole_frame_max"]["bw_p999_max"] < 250 and d["whole_frame_max"]["bw_frac_ge250_max"] < 0.001
+    r = {b["lo"]: b for b in d["grain"]["2_KODAKPORTRA400/R"]}
+    assert r[245]["frac_255"] > 0.03 and r[245]["s_px"] > 0.9 * r[225]["s_px"]      # 彩色 R: 硬截断 (σ 不降, 堆在 255)
+    s = [b["slope_median"] for b in d["bw_slope_pooled"] if b["lo"] >= 216 and b["slope_median"]]
+    assert len(s) == 6 and all(a > b for a, b in zip(s, s[1:])) and s[-1] < 35

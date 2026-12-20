@@ -338,7 +338,10 @@ def test_clipped_white_uses_film_print_position(film):
     from silvergrain.image import _software_radius, get_scanner
     img = _clip_scene()
     n = 96
-    kw = dict(format=3 * n * 6.0 / 1000, seed=5)
+    if film == "kodak_trix_400":                  # T55n: 实测肩部下纸白本来就没有暗点 (规则几乎不动); 规则的机制在 T55b 的直线外推下检验
+        o = _with_anchor("off", img, film, format=3 * n * 6.0 / 1000, seed=5)
+        assert np.mean(o.encoded[4:n - 4, 4:n - 4] * 255 < 240) < 0.001
+    kw = dict(format=3 * n * 6.0 / 1000, seed=5, lab="rpl_noritsu_t55b")
     a = _with_anchor("off", img, film, **kw)
     b = _with_anchor("photo", img, film, **kw)
     ea, eb = a.encoded * 255, b.encoded * 255
@@ -382,6 +385,55 @@ def test_grain_mode_clip_rule_independent_of_timing():
     a = sg.apply_to_image(img, "kodak_trix_400", timing="auto", **kw)
     b = sg.apply_to_image(img, "kodak_trix_400", timing="fixed", **kw)
     assert np.array_equal(a.linear, b.linear)
-    c = _with_anchor("lab", img, "kodak_trix_400", timing="auto", **kw)
-    d = _with_anchor("lab", img, "kodak_trix_400", timing="fixed", **kw)
+    c = _with_anchor("lab", img, "kodak_trix_400", timing="auto", lab="rpl_noritsu_t55b", **kw)     # T55n: 肩部下 lab 锚也不动, 用 T55b 曲线
+    d = _with_anchor("lab", img, "kodak_trix_400", timing="fixed", lab="rpl_noritsu_t55b", **kw)
     assert not np.array_equal(c.linear, d.linear)
+
+
+def test_lab_tone_bw_shoulder_t55n():
+    """T55n: 黑白冲印店影调在码值 216 以上是实测的肩部 (斜率降到约 26 码值 / D), 不是直线冲到 255; 216 及以下与 T55b 逐位相同。"""
+    from silvergrain import database as db
+    from silvergrain.labtone import tone
+    d = db.load_json("lab_tone.json")
+    new, old = d["rpl_noritsu"]["bw"]["curve"], d["rpl_noritsu_t55b"]["bw"]["curve"]
+    n = len(old["code"])
+    assert old["code"][-1] == 216.0 and all(new[k][:n] == old[k] for k in old)
+    assert new["code"][-1] == 248.0 and new["shoulder"]["from_code"] == 216.0
+    s = np.asarray(new["slope_median"][n - 1:])
+    assert np.all(np.diff(s) < 0) and s[0] > 120 and s[-1] < 35
+    for ch in "RGB":                                                        # 彩色不变
+        assert d["rpl_noritsu"]["colour"][ch]["curve"] == d["rpl_noritsu_t55b"]["colour"][ch]["curve"]
+    (T,), (T0,) = tone("rpl_noritsu", "bw"), tone("rpl_noritsu_t55b", "bw")
+    assert T.u[-1] > 1.0 and T0.u[-1] == pytest.approx(0.7075, abs=1e-3)
+    for u in (0.5, 0.6, 0.7):
+        assert T.code_of(u) < T0.code_of(u)
+    assert float(T.slope(0.0)) == pytest.approx(float(T0.slope(0.0)))
+
+
+def test_shoulder_measurement_is_numbers_only():
+    import gzip
+    import json
+    from pathlib import Path
+    p = Path(__file__).resolve().parents[2] / "tools" / "eval" / "t55n" / "shoulder_real.json.gz"
+    if not p.exists():
+        pytest.skip("filmlab tools/eval 不在")
+    d = json.load(gzip.open(p, "rt", encoding="utf-8"))
+    assert d["zip"].startswith("https://") and set(d) >= {"bw_slope", "grain", "whole_frame"}
+    pooled = [b for b in d["bw_slope"]["pooled"] if b["lo"] >= 216 and b["slope_median"]]
+    assert len(pooled) == 6 and all(a["slope_median"] > b["slope_median"] for a, b in zip(pooled, pooled[1:]))
+    tx = {b["lo"]: b for b in d["grain"]["6_KODAK400TX/Y"]}
+    assert tx[210]["s_px"] > 3 * tx[245]["s_px"]                    # 真实 Tri-X: 近纸白的颗粒随肩部收小
+    assert all(b.get("n", 0) == 0 for k, v in d["grain"].items() for b in v if b["lo"] == 250 and k.endswith("/Y"))
+
+
+def test_grain_mode_near_white_no_dark_specks_t55n():
+    """T55n: 均匀照片码值 250 (Tri-X grain), 低于 240 的像素: 肩部 ≈ 0 (真实 RPL 平均码值 245–250 的块 1.4%); T55b 的直线外推 > 1%。"""
+    from silvergrain.image import srgb_encode
+    v = ((250 / 255 + 0.055) / 1.055) ** 2.4
+    g = np.full((192, 192, 3), v)
+    frac = {}
+    for lab in ("rpl_noritsu", "rpl_noritsu_t55b"):
+        r = sg.apply_to_image(g, "kodak_trix_400", "xtol", format=192 * 20 / 1000, mode="grain", scanner="noritsu_rpl", seed=1,
+                              timing="fixed", lab=lab, film_gauge="120")
+        frac[lab] = float(np.mean(255 * srgb_encode(r.linear[..., 0]) < 240))
+    assert frac["rpl_noritsu"] < 0.002 and frac["rpl_noritsu_t55b"] > 0.01

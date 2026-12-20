@@ -158,6 +158,17 @@ def summarize(rep):
         f = r["fuji"]
         L.append(f"T55m Fuji 2005 (T46 训练行, 留一 / 公布; 容差 ±{tol['fuji']:.0%}): " + ", ".join(
             f"{x['film']} {x['loo_model_over_official']:.2f}" for x in f["rows"].values()))
+    if "t55n" in rep:
+        r = rep["t55n"]
+        L.append("T55n 黑白冲印店影调局部斜率 dCode/dD (扫描 ↔ 翻拍, 40 像素块, 帧间中位; 帧数): " + ", ".join(
+            f"{b['lo']}–{b['hi']}: {b['slope_median']:.0f} ({b['n_frames']})" for b in r["bw_slope_pooled"] if b["slope_median"] and b["lo"] >= 200)
+            + f"; 黑白帧亮度 p99.9 最大 {r['whole_frame_max']['bw_p999_max']:.0f}, ≥ 250 的像素最多 {r['whole_frame_max']['bw_frac_ge250_max'] * 100:.2f}%")
+        for k, v in r["cases"].items():
+            for lab in ("rpl_noritsu", "rpl_noritsu_t55b"):
+                x = v[lab]
+                L.append(f"T55n 近纸白颗粒 {k} [{lab}] σ_px 真实/模型 " + ", ".join(f"{c['code']:.0f}: {c['ratio']:.2f}" for c in x["compare"])
+                         + f" (变化 {x['ratio_spread']:.2f}, 容差 ≤ {r['tolerance']['sigma_shape']}, {'通过' if x['passed'] else '不通过'}); 低于 240 真实/模型 "
+                         + ", ".join(f"{c['code']:.0f}: {c['real_below_240'] * 100:.1f}/{c['model_below_240'] * 100:.1f}%" for c in x["compare"] if c["code"] >= 240))
     if "filmside" in rep:
         r = rep["filmside"]
         for f, v in r["film_side"].items():

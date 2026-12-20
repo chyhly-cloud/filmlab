@@ -15,6 +15,7 @@
   t55i      T55i: 彩色负片: 每层 σ(D) 对 Kodak 5219/5213/5207/5203、Noritsu 链的色度 (4:2:0 与色度平滑)、亮度胶片侧与暗部差距的归因
   t55m      T55m: grain 模式截断像素 (码值 255 / 0) 的印片位置; 独立证据: HP5+ σ(D) 形状 (grainifier)、Rodinal / D-76 (Schmidt)、
             彩负趾部 (Verita 200D、Shafer & DeCaro 1999)、Fuji 2005 RMS
+  t55n      T55n: 冲印店影调的高光段 (实测肩部) 与近纸白的颗粒: 真实 RPL 读数对模型 (T55n 肩部 / T55b 直线外推)
   filmside  T55f: 原生网格上显式 vs closed_form 的尾巴; 配准得到的胶片侧 σ_D(D) 对模型
   labtone   T55b: 冲印店实测影调 (rpl_noritsu) 下 grain / full 模式的同码值颗粒, 对 Tri-X、HP5+ 与 RPL 彩负 5 种
 结果写到 silvergrain/validation/results/report.json (或给定路径); 断点续跑: 已有的项不重算 (--redo 重算)。"""
@@ -23,7 +24,7 @@ import sys
 import time
 from pathlib import Path
 
-ORDER = ("t47", "t47b", "t53", "t50", "t55g", "t55h", "t55i", "t55j", "t55m", "fastpath", "scanner_fit", "filmside", "realscan", "labtone", "t46")
+ORDER = ("t47", "t47b", "t53", "t50", "t55g", "t55h", "t55i", "t55j", "t55m", "t55n", "fastpath", "scanner_fit", "filmside", "realscan", "labtone", "t46")
 
 
 def _default(o):
@@ -88,6 +89,9 @@ def main(argv):
             r = run()
         elif name == "t55m":
             from .t55m_evidence import run
+            r = run()
+        elif name == "t55n":
+            from .t55n_highlight import run
             r = run()
         elif name == "filmside":
             from .filmside import run

@@ -592,7 +592,7 @@ def finish(ex, rr, mode="grain", scanner_key=None):
     return res, info
 
 
-LAB_SCANNER = {"rpl_noritsu": "noritsu_rpl"}             # 冲印店影调 → 同一家冲印店的空间传递 (scanners.json)
+LAB_SCANNER = {"rpl_noritsu": "noritsu_rpl", "rpl_noritsu_t55b": "noritsu_rpl"}   # 冲印店影调 → 同一家冲印店的空间传递 (scanners.json)
 LUMA_709 = np.array([0.2126, 0.7152, 0.0722])          # 线性 sRGB 的亮度 (黑白颗粒的密度由它定)
 LUMA_601 = np.array([0.299, 0.587, 0.114])           # T55j: 彩色自动定光的曝光加权 (冲印店按亮度定曝光)
 MEAN_FIX_BIN = 0.02            # 平均修正按 u (底片密度, 相对锚点) 分档的宽度

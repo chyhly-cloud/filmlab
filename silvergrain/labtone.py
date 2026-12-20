@@ -3,7 +3,10 @@
 曲线写成 code = T(u), u = D − D_118 (该帧码值 118 = sRGB 中灰处的底片密度; 冲印店逐帧定光只平移密度轴)。
 帧间合并在码值域 (每个码值上各帧局部斜率的中位, 再积分), 保留颗粒所见的局部斜率。
   · "rpl_noritsu" 黑白: 14 帧 (Tri-X、HP5+) 的帧间中位, 银密度; 彩色: 31 帧 (5 种彩负) 每通道, 模型染料当量密度。
-  · 测量范围外 (黑白约码值 16–217) 按端点斜率线性外推到 0 / 255 (外推段在 info 里标明)。
+  · T55n: 黑白在码值 216 以上接实测的高光段 (肩部, 到 248): 扫描 ↔ 翻拍配准后的局部斜率从 130 降到约 26 码值 / D
+    (近似一阶饱和 dCode/du = 3.9 (255.2 − 码值)), 不是直线冲到 255 的硬截断; 216 及以下不变。
+  · "rpl_noritsu_t55b": T55b 的曲线 (黑白 216 以上直线外推), 只为对照。
+  · 测量范围外 (黑白码值 16 以下、248 以上; 彩色 R / G / B 约 34 / 18 / 8 以下、234 / 230 / 234 以上) 按端点斜率线性外推到 0 / 255。
 """
 from dataclasses import dataclass
 from functools import lru_cache
@@ -12,7 +15,7 @@ import numpy as np
 
 from . import database as db
 
-LABS = ("rpl_noritsu",)
+LABS = ("rpl_noritsu", "rpl_noritsu_t55b")
 
 
 @dataclass(frozen=True, eq=False)
