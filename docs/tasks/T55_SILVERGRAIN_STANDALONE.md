@@ -2382,3 +2382,136 @@ repo 的 report.json 只替换了 labtone、t55m、filmside、t55j，并加了 t
   - 所以 T55n 肩部的**位置**可信（纸白处的暗点确实来自直线外推），但肩部的**陡度**对颗粒而言可能偏缓，使模型在 210–240 的颗粒偏弱。现有数据（每帧斜率 ±15%）分不开这一点和胶片侧 D > 1.3 的量级问题。不改，记入局限。
   - 能分开它们的证据：RPL 扫描的阶梯密度片，或 Tri-X 在 D 1.3–2.0 的独立 σ_D 数据。
 - 包代码没有改；filmlab 逐位不变。
+
+## T55p：全分辨率照片的峰值内存（Claude；结果逐位不变）
+
+### p.0 结论
+
+- **24 MP ≤ 2 GB 达到了**：grain 模式、默认设置，Tri-X D-76 与 Portra 400，k = 1 与 k = 2，峰值常驻内存 1.67–1.85 GB（T55o 的代码 3.39–4.05 GB），含调用者持有的 0.58 GB float64 输入。
+- **结果逐位不变**：8 种基准（两种胶片 × 两种 k × 6 / 24 MP）的输出与 785915d 逐位相同（`np.array_equal`，两次独立运行）；另 29 种小图情形的输出与信息字段（含键的顺序）逐位相同；命令行 7 种情形的输出文件逐字节相同。没有用 float32，也没有近似。
+- **时间**：所有情形都比 T55o 快（6 MP 快 15–22%，24 MP 快 27–33%）。原因是不再建整幅的临时数组，并不是算法变了。
+- 做法：grain 模式的默认路径改成按行条的管线（`silvergrain/stream.py`）。不满足条件的情形照旧走整幅路径，两条路径逐位相同。
+
+### p.1 剖析（785915d，花 3040 × 2014 放大到 6000 × 3975；4 核；RSS 采样 + tracemalloc；`scratchpad/t55p/w/memprof.py`、`livemem.py`）
+
+| 情形 | 峰值 | 峰值在哪一步，内存是什么 |
+|---|---|---|
+| Tri-X 24 MP | 3.39 GB | finish_lab（照片网格）：D、D̄、δ、截断后的 rgb 副本、输出各一份整幅数组，加上 `_sharpen3`、`srgb_encode`、`_mean_fix` 的整幅临时数组 |
+| Portra 24 MP | 4.05 GB | 两处几乎一样高：`_render_dye`（原生网格 4163 × 6264 的三层平均密度与颗粒密度各 0.63 GB，加上 4 个条带同时在算，每个约 0.4 GB）；finish 里色度高斯的整幅 FFT（`rfft2` 的复数频谱与临时数组） |
+| Portra 6 MP | 3.04 GB | 渲染：原生网格与 24 MP 相同（2600 万像素） |
+
+- 每个染料条带（256 × 6264 行，tracemalloc）峰值 412 MB。其中 `develop_probability` 的 (…, 5) 整表约 0.25 GB，`_layer_fluct_t46` 里各档的临时数组约 0.1 GB。
+- 改成分条之后，还发现多线程阶段 glibc 各线程的 malloc 区（arena）不把释放的内存还给系统：Portra 24 MP 实际在用 1.7 GB，常驻 2.6 GB。逐条释放的 δ 块留在堆中间，不调用 `malloc_trim` 也不会还给系统。
+
+### p.2 改了什么（全部逐位不变）
+
+1. **分条管线**（新 `silvergrain/stream.py`；`apply_to_image` 在 `stream.eligible(...)` 成立时调用）：
+   - **条件**：grain 模式；冲印店影调（lab 不为 None）；`grain_density="film"`；`metering="fixed"`；不 `keep_render`；有原生网格的线阵扫描仪；只用 3 抽头锐化与无阈值的色度高斯（Noritsu）；渲染法为 closed_form 或负片的染料云。否则走原来的整幅路径。
+   - **曝光**：照片行 → 光谱曝光 → log → 稀疏三角核按行切出（列号平移，存储顺序不变）→ exp，只在渲染需要的行上算（64 行一块）。黑白 closed_form 要整幅的曝光档范围，所以存原生网格的 H 一份（0.2 GB）。
+   - **渲染**：
+     - 染料云：每个 256 行条带（随机数流 `[seed, 条带号, 7]` 不变）渲染完立即重采样到照片网格的 64 行条。平均密度 D̄ 在显影之后按行重算（同一逐行运算），不在显影时多占一份。
+     - 在途与待重采样的条带数 ≤ workers + 2。
+     - closed_form 的准备与逐条计算抽成 `render._SilverGaussian`，与 `render_silver_gaussian` 共用。
+   - **照片网格上只存每层的 δ = D − D̄**（64 行一块，最后一遍用完即放），以及截断像素的稀疏位置（行列号 int32）。
+   - **finish_lab 的各项整幅统计按同一累加顺序流式计算**：
+     - 定光锚的整帧平均：彩色按行顺序累加（= numpy 沿 axis 0 的逐行求和）；黑白按 numpy 的成对求和树（`PairwiseSum`：n > 8 时在 n/2 − (n/2 mod 8) 处二分，叶 ≤ 8192 交给 `np.add.reduce`）。
+     - `_mean_fix` 的分组：第 1 遍是分档直方图（整数），按同一合并规则分组；第 2、3 遍用 `np.add.at` 按像素顺序累加（与 `np.bincount(weights=…)` 的逐元素顺序相同）。
+     - `mean_rel_shift`：成对求和树。
+     - `slope_code_per_D`：`np.median` 的精确值，三遍分层计数（16 位、16 位，再收集剩下的值）。
+   - **截断像素（T55m）**：本来就是稀疏的，用 `_clipped_factor` 的同一逐元素运算。补算块（`_software_patched`）用原来的窗口与函数，从滚动缓存的 d_new 行里取窗口。
+   - **冲印店软件**：
+     - 3 抽头锐化按条做（上下各 1 行）。
+     - 色度高斯的 FFT 拆成逐行 rfft → 逐列 fft → 乘 MTF → 逐列 ifft（不归一）→ 逐行 irfft（不归一）→ 乘 1/(H·W)（`gauss_rows`）。这与 scipy 1.18（ducc0）的 `rfft2` / `irfft2` 是同一分解，实测对各种尺寸（含质数）、各种条宽都与 `image._gauss` 逐位相同。整幅只多一份复数频谱。
+2. **染料云条带**（`dye.py`）：
+   - 每个尺寸档的显影概率现算（`_develop_probability_col`：标量因子与整表广播逐位相同），不建 (…, 5) 的整表。
+   - `_layer_fluct_t46` 的各档运算原位进行、用完即放，随机数的抽取顺序不变；ρ 到最后才算。
+   - 每条带峰值 412 → 104 MB。整幅路径（full 模式）也受益：Portra full 24 MP 3.83 → 3.02 GB。
+3. **closed_form 的白噪声**（`render._padded_noise`）：按 512 行块抽取（Generator 按 C 顺序取数，分块与整块的数列相同），直接写进延拓后的 float32 数组（= `np.pad(…, "symmetric")`）。不再有整幅的 float64 噪声和延拓前的副本。
+4. **读入与写出**：
+   - `load_image` 不再复制调用者的 C 连续 float64 数组与 Photo 像素（内部 `_status`；之后不原位改写它，`Exposure.own`）。
+   - 单色判断按行条做。
+   - `expose(_lazy=True)` 在固定测光时不算整幅曝光（整幅路径需要时由 `_full_exposure` 补算，同一运算）。
+   - `photo._decode` 与写出的量化（`photo._quantize`）按 512 行条：逐元素运算与行内矩阵乘，结果逐位相同。
+5. **`malloc_trim`**：在多线程阶段之后、渲染中每交出 4 个照片行条、最后一遍每处理 4 条时调用（glibc；其他平台什么也不做）。
+
+### p.3 逐位相同的证据（`scratchpad/t55p/`）
+
+- **8 种基准**（`w/bench_all.sh`）：Tri-X / Portra × k 1 / 2 × 6 / 24 MP。785915d（`git archive` 到 `ref/`）与本次代码在单独进程里各跑两遍，输出 `.npy` 8/8 逐位相同。Portra full 24 MP 也逐位相同。
+- **29 种小图情形**（`w/headcmp.py`；输出与 info 的 repr 比较，含键的顺序）：
+  - FiveK 600 × 900 裁块：Tri-X、Portra k = 2、Rodinal + 25 号滤镜、Ektar 645；
+  - 合成场景（HDR 白 4.0、正好 1.0、纯黑、单通道截断，触发 T55m 的改值与补算块）：Tri-X（timing auto / workers 1）、Portra（workers auto / 1）、X-Tra greyworld、Vision3 500T、HP5 +1 EV、Tri-X k = 2（原生 9 µm，原生网格比照片大 4 倍）；
+  - Display P3 照片（Portra、Tri-X）、灰度输入（HP5、Portra）；
+  - 奇数尺寸：原生网格比照片粗，以及原生 = 照片（不重采样）；
+  - `CLIP_ANCHOR` lab / off；
+  - 走整幅路径的：full（彩色、黑白）、显式、Ektachrome、metering average、lab=None、Frontier、无扫描仪、通道反序 + Frontier。
+  - 29/29 逐位相同。`w/which.py` 确认其中 20 种走了分条路径，9 种走整幅路径。
+- **命令行**：
+  - 5 个小文件（16 位 TIFF → 16 位 TIFF、P3 JPEG → JPEG / 16 位 PNG、灰度 PNG、TIFF → full JPEG）；
+  - 2 个 24 MP 文件（16 位 TIFF Tri-X、P3 JPEG Portra）；
+  - 输出文件与 785915d 逐字节相同（`cmp`）。
+- **原语与端到端的测试**：见 p.6。
+- **检验报告**：`python -m silvergrain.validation scratchpad/t55p/report_new.json` 与仓库的 report.json 逐叶比较。各节齐全；差别只有耗时字段，以及 t50 的 13 个叶子的已知 ~1e-9 舍入差。
+
+### p.4 时间与内存（4 核，`workers="auto"`；`w/bench.py`，单独进程，`ru_maxrss`；两组在空闲机器上先后运行）
+
+| 情形 | 6 MP：785915d → T55p | 24 MP：785915d → T55p |
+|---|---|---|
+| Tri-X D-76 grain k = 1 | 17.2 s / 1.62 GB → 14.5 s / 1.16 GB | 26.8 s / 3.39 GB → 18.0 s / 1.67 GB |
+| Tri-X D-76 grain k = 2 | 18.3 s / 1.65 GB → 15.5 s / 1.18 GB | 27.9 s / 3.47 GB → 19.6 s / 1.71 GB |
+| Portra 400 grain k = 1 | 64.3 s / 3.04 GB → 52.5 s / 1.06 GB | 85.9 s / 4.05 GB → 62.5 s / 1.81 GB |
+| Portra 400 grain k = 2 | 62.0 s / 3.11 GB → 48.6 s / 1.09 GB | 81.1 s / 4.04 GB → 59.0 s / 1.85 GB |
+| Portra 400 full（整幅路径） | — | 74.4 s / 3.83 GB → 70.6 s / 3.02 GB |
+| 命令行 16 位 TIFF，Tri-X | — | 28.0 s / 2.84 GB → 21.1 s / 1.70 GB |
+| 命令行 P3 JPEG，Portra | — | 94.7 s / 3.69 GB → 70.5 s / 1.86 GB |
+
+- **24 MP Portra 的 1.81 GB 由什么组成**：
+  - 输入 0.58 GB；输出 0.58 GB（逐条写入）；δ 三层 0.58 GB（渲染结束时最多，最后一遍里随输出写入逐条释放）；
+  - 截断像素的位置约 0.1 GB（这张花的高光多）；
+  - 4 个在算的条带各约 0.1 GB，另有 2 个待重采样；
+  - Python、numpy、scipy 本身约 0.15 GB。
+- 彩色 24 MP 的下限约为 输入 + 输出 + δ ≈ 1.75 GB。再往下就要把 δ 或输出改成 float32，结果会变。
+- **Python 堆峰值**（tracemalloc，不含输入；1100 × 1650，像素间距同 24 MP）：Tri-X 165 → 118 B/像素，Portra 371 → 113 B/像素。测试 `test_peak_memory_per_pixel` 以 140 / 150 为界。
+
+### p.5 没有做的
+
+- **整幅路径的情形没有分条**：full 模式、显式银粒、反转片、Frontier（USM）、`metering="average"`、`keep_render`、`lab=None`、`grain_density` 的对照选项。它们的内存只因 p.2 的 2–4 项而少一些，例如 Portra full 24 MP 仍需 3.0 GB。
+  - full 模式的定光要整帧统计，冲印店链里有 USM；可以按同样的办法分条，但没有做。
+- **`WORKER_BYTES["dye"]` 仍为 0.45 GB**：现在每个条带约 0.2 GB，`workers="auto"` 在内存少的机器上偏保守。没有改，以保持 `workers="auto"` 的选法不变。
+- **常驻内存依赖 glibc 的 `malloc_trim`**：macOS / Windows 上没有测，常驻内存可能更高；Python 堆的峰值与平台无关。
+- **内存回归测试**用 tracemalloc（Python 堆），不是常驻内存。常驻内存的 2 GB 只在本机实测。
+- 染料云路径的 `info["method"]` 显示 "explicit"（命令行打印 "渲染法 explicit"），T55p 之前也是这样，没有改。
+
+### p.6 文件
+
+- **新**：
+  - `silvergrain/stream.py`：分条管线；
+  - `silvergrain/tests/test_sg_stream.py`，19 项：
+    - 原语：`PairwiseSum` 对 `np.sum` / `np.mean` / `(N, 1).mean(0)`，`ExactMedian` 对 `np.median`，`gauss_rows` 对 `_gauss`（4 种尺寸 × 3 种条宽），`_padded_noise` 对 `np.pad`，按行切出的重采样对 `resample2`，读写的行条对整幅；
+    - 端到端分条 = 整幅：5 种情形 × 行条 16 / 32 / 64，补算块缩到 64，使条边落在锐化、色度高斯与补算窗口的作用范围里，并确认触发了补算；另有 P3、灰度、截断锚、s = 1 的情形；
+    - 其他路径不走分条；调用者的数组不被改写；Python 堆峰值每像素的上界。
+- **改**：
+  - `silvergrain/image.py`：`apply_to_image` 的分条分派；`expose(_lazy)`、`_relative_exposure`、`_full_exposure`；`load_image(_status)`；`_allclose_rows`；`Exposure.resp / scale / own`；`finish_lab` 的 `ex.own`；`lab_anchor(g=…)`；`save_image` 按行条；
+  - `silvergrain/render.py`：`_padded_noise`、`_SilverGaussian`；
+  - `silvergrain/dye.py`：`_develop_probability_col`，`apply_dye_grain` 与 `_layer_fluct_t46` 原位；
+  - `silvergrain/photo.py`：`_decode` 与 `_quantize` 按行条（`ROWS`）；
+  - `silvergrain/README.md`：2.1 节的速度与内存一条，第 7 节。
+- **scratchpad**（`t55p/`）：
+  - `w/`：mkin.py、bench.py、bench_all.sh、memprof.py、livemem.py、snap.py、bandmem*.py、prim.py、fftt.py、pairw.py、mm.py、quick.py、headcmp.py、which.py、tmpeak.py、clirss.py、cliprof.py；
+  - `w/bench_ref2.jsonl`、`bench_new2.jsonl`；`report_new.json`；`validation.log`；`pytest_final.log`；
+  - `ref/`：785915d 的代码。
+  - FiveK DNG 已删；由它算出的 .npy 与命令行测试文件只在 scratchpad。
+
+### p.7 测试与逐位检验
+
+- `pytest -q silvergrain/tests tests/test_t55_silvergrain.py`：140 项通过，1 项失败（已知的 `test_t53_closed_form_identical`）。新测试 `test_sg_stream.py` 19 项约 30 s。
+- `git diff -- filmlab` 为空。
+
+## 负责人结论（T55p）
+
+- **接受。** 默认 grain 模式下，24 MP 的峰值内存由 3.4–4.1 GB 降到 1.67–1.85 GB（Tri-X 与 Portra 400，k = 1 和 2，其中含调用方 0.58 GB 的输入），所有情况都更快：Tri-X 24 MP 26.8 → 18.0 s，Portra 85.9 → 62.5 s。
+- **逐位不变：** 负责人另做了一次检验。用 `git archive 785915d` 取出旧代码，与新代码跑同一张 1050×700 的合成 HDR 图（Tri-X 与 Portra 400），输出的 SHA256 相同。测试共 140 项通过，另有已知的 1 项失败；filmlab 逐位不变。
+- **局限：**
+  - full 模式等其他路径没有改成分条处理，Portra full 24 MP 仍要 3.0 GB；
+  - 内存数字依赖 glibc 的 `malloc_trim`，macOS / Windows 上没有测；
+  - 内存测试量的是 Python 堆，不是 RSS；
+  - `info["method"]` 在染料路径上显示为 "explicit"，与旧版一致，以后再改名。

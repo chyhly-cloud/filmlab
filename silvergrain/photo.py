@@ -48,6 +48,7 @@ SPACES = {   # 标准: IEC 61966-2-1 (sRGB), SMPTE EG 432-1 / Apple (Display P3)
 LIBRAW_SRGB_TO_PROPHOTO = np.array([[0.529317, 0.330092, 0.140588], [0.098368, 0.873465, 0.028169], [0.016879, 0.117663, 0.865457]])
 RAW_EXT = (".dng", ".cr2", ".cr3", ".nef", ".arw", ".raf", ".orf", ".rw2", ".pef", ".srw", ".raw", ".rwl", ".3fr", ".iiq")
 HEIF_EXT = (".heic", ".heif", ".hif", ".avif")
+ROWS = 512                     # T55p: 读写时按行条转换 (只影响内存)
 ALPHA_EXT = (".png", ".tif", ".tiff", ".webp")
 
 
@@ -395,16 +396,19 @@ def _decode(arr, maxval, space, trc, matrix, gray):
     if not maxval:                                          # 浮点 = 源空间原色的线性值 (不经过传递函数)
         v = arr.astype(np.float64)
         return v @ matrix.T if (matrix is not None and not gray) else v
-    v = arr.astype(np.float64) / maxval
-    if space in ("srgb", "srgb_gray"):
-        return _srgb_decode(v)
-    if gray:
-        return trc_decode(trc[0], v)
-    lin = np.empty(v.shape)
-    for c in range(3):
-        lin[..., c] = trc_decode(trc[c], v[..., c])
-    del v
-    return lin @ matrix.T if matrix is not None else lin
+    lin = np.empty(arr.shape)
+    for r0 in range(0, arr.shape[0], ROWS):                 # T55p: 按行条 (逐元素运算与行内矩阵乘, 结果逐位不变; 内存)
+        v = arr[r0:r0 + ROWS].astype(np.float64) / maxval
+        if space in ("srgb", "srgb_gray"):
+            lin[r0:r0 + ROWS] = _srgb_decode(v)
+        elif gray:
+            lin[r0:r0 + ROWS] = trc_decode(trc[0], v)
+        else:
+            x = np.empty(v.shape)
+            for c in range(3):
+                x[..., c] = trc_decode(trc[c], v[..., c])
+            lin[r0:r0 + ROWS] = x @ matrix.T if matrix is not None else x
+    return lin
 
 
 def _cms_to_srgb(im, icc, notes):
@@ -725,6 +729,19 @@ def encode_for(lin, photo=None, mode="grain"):
     return v, icc, False
 
 
+def _quantize(lin, photo, mode, bits):
+    """encode_for → round(码值 × 255 / 65535) 的整数数组, 按行条 (T55p: 逐元素运算, 结果逐位不变; 不建整幅的浮点码值)。"""
+    scale = 65535.0 if bits == 16 else 255.0
+    a = np.empty(lin.shape, np.uint16 if bits == 16 else np.uint8)
+    icc, srgb_out = None, True
+    for r0 in range(0, max(1, lin.shape[0]), ROWS):
+        v, icc, srgb_out = encode_for(lin[r0:r0 + ROWS], photo, mode)
+        v *= scale                                               # 原位 (= np.round(v * scale), 同一数值)
+        np.round(v, out=v)
+        a[r0:r0 + ROWS] = v.astype(a.dtype)
+    return a, icc, srgb_out
+
+
 def write_photo(path, lin, photo=None, bits=8, mode="grain", params=None, quality=95):
     """工作空间线性 → 文件 (见模块说明)。photo = None: 与 save_image 相同 (sRGB, 无元数据)。"""
     path = Path(path)
@@ -735,12 +752,8 @@ def write_photo(path, lin, photo=None, bits=8, mode="grain", params=None, qualit
         raise ValueError("16 位输出请用 .png 或 .tif")
     if ext not in (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".bmp"):
         raise ValueError(f"不认识的输出格式: {ext}")
-    v, icc, srgb_out = encode_for(lin, photo, mode)
+    a, icc, srgb_out = _quantize(lin, photo, mode, bits)
     scale = 65535.0 if bits == 16 else 255.0
-    v *= scale                                                   # 原位 (= np.round(v * scale), 同一数值)
-    np.round(v, out=v)
-    a = v.astype(np.uint16 if bits == 16 else np.uint8)
-    del v
     alpha = None
     if photo is not None and photo.alpha is not None and ext in ALPHA_EXT:
         alpha = np.round(_resize_alpha(photo.alpha, photo.alpha_max, a.shape[:2]) * scale).astype(a.dtype)

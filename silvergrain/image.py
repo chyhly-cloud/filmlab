@@ -96,20 +96,30 @@ def _decode_signed(v):
     return np.copysign(out, v, out=out)
 
 
-def load_image(src, encoding="auto", _own=False):
+def load_image(src, encoding="auto", _own=False, _status=None):
     """路径 / photo.Photo / 数组 → (线性浮点 (h, w, 3) 或 (h, w), 说明)。
     文件 (T55l): photo.read_photo —— EXIF 方向转正, ICC / EXIF ColorSpace / nclx 的色彩空间换到工作空间 (线性 sRGB 原色,
     广色域的颜色不截断), 位深按数据类型, 透明度另存; HEIC (pillow-heif)、16 位 PNG (imagecodecs)、TIFF (tifffile)、RAW (rawpy)。
     sRGB (或没有配置) 的文件与 T55k 逐位相同。
     数组: 整数按 sRGB 编码解码 (uint8 → 255, uint16 → 65535; 其他整数类型按最大值猜 8 / 16 位); 浮点 encoding="auto" 时当作
-    线性 (encoding="srgb" 则先解码)。"""
+    线性 (encoding="srgb" 则先解码)。
+    _status (T55p, 内部): 给一个 dict 时, 调用者自己的 C 连续 float64 数组 / Photo 像素不复制 (返回的就是它, 只读),
+    _status["own"] 记下返回的数组是否归本次调用所有 (可以原位改写)。"""
     from .photo import Photo, read_photo
+    nocopy = _status is not None
+    own = True
     if _is_path(src):
         src, _own = read_photo(src), True
     if isinstance(src, Photo):                                  # 调用者自己的 Photo: 复制 (之后的步骤会原位改写), 除非 transfer
         if src.linear is None:
             raise ValueError("这个 Photo 的像素已经交给过 apply_to_image (transfer=True)")
-        lin, meta = (src.linear if (_own or src.transfer) else src.linear.copy()), src.meta()
+        if _own or src.transfer:
+            lin = src.linear
+        elif nocopy:                                            # T55p: 只读使用, 不复制
+            lin, own = src.linear, False
+        else:
+            lin = src.linear.copy()
+        meta = src.meta()
         if src.transfer:
             src.linear = None
     else:
@@ -127,15 +137,25 @@ def load_image(src, encoding="auto", _own=False):
             meta.update(bits=16 if mx > 255 else 8, encoding="srgb")
             lin = srgb_decode(arr.astype(np.float64) / mx)
         else:
-            a = arr.astype(np.float64)
             if encoding == "srgb":
-                lin = srgb_decode(a); meta["encoding"] = "srgb"
+                lin = srgb_decode(arr.astype(np.float64)); meta["encoding"] = "srgb"
             else:
-                lin = a; meta["encoding"] = "linear"
-    if lin.ndim == 3 and np.allclose(lin[..., 0], lin[..., 1]) and np.allclose(lin[..., 1], lin[..., 2]):
+                if nocopy and arr.dtype == np.float64 and arr.flags.c_contiguous:   # T55p: 与 astype 的副本逐位相同, 只读使用
+                    lin, own = arr, False
+                else:
+                    lin = arr.astype(np.float64)
+                meta["encoding"] = "linear"
+    if lin.ndim == 3 and _allclose_rows(lin[..., 0], lin[..., 1]) and _allclose_rows(lin[..., 1], lin[..., 2]):
         meta["mono_content"] = True
     meta["mono"] = lin.ndim == 2
+    if _status is not None:
+        _status["own"] = own
     return lin, meta
+
+
+def _allclose_rows(a, b, rows=256):
+    """np.allclose(a, b), 按行条 (逐元素判断, 结果相同; T55p: 不建整幅的临时数组)。"""
+    return all(np.allclose(a[r0:r0 + rows], b[r0:r0 + rows]) for r0 in range(0, a.shape[0], rows))
 
 
 def save_image(path, lin, bits=8, photo=None, mode="grain", params=None):
@@ -143,9 +163,9 @@ def save_image(path, lin, bits=8, photo=None, mode="grain", params=None):
     photo (T55l, photo.Photo): 按输入的色彩空间 / ICC / EXIF / 透明度写回 (photo.write_photo; grain 模式写回输入的空间,
     full 模式写 sRGB)。params: 记录到 ImageDescription 的参数。"""
     if photo is None and params is None and bits == 8:
-        v = srgb_encode(np.clip(lin, 0, 1))
         from PIL import Image
-        a = np.round(v * 255).astype(np.uint8)
+        from .photo import _quantize
+        a = _quantize(lin, None, "grain", 8)[0]                 # = round(srgb_encode(clip(lin, 0, 1)) · 255), 按行条
         kw = dict(quality=95) if str(path).lower().endswith((".jpg", ".jpeg")) else {}
         Image.fromarray(a).save(path, **kw)
         return
@@ -479,32 +499,36 @@ class Exposure:
     info: dict
     source: object = None       # T55l: 输入文件的 photo.Photo (不含像素)
     gamut: np.ndarray = None    # T55l: 工作空间 → 照片自己色彩空间的线性矩阵 (广色域输入; None = sRGB, 原路径)
+    resp: object = None         # T55p: 线性 RGB → 每层相对曝光 (spectra.layer_response)
+    scale: float = None         # T55p: 相对曝光 → H (lux·s) 的倍数
+    own: bool = True            # T55p: rgb 归本次调用所有 (False: 调用者的数组, 只读)
 
 
 def expose(image, film="kodak_trix_400", developer=None, grain_scale=1.0, format="35mm", output_px=None, exposure_ev=0.0,
-           metering="fixed", filter=None, filter_compensate=True, encoding="auto"):
-    """步骤 0–2: 读入、几何、曝光 (见模块说明)。"""
+           metering="fixed", filter=None, filter_compensate=True, encoding="auto", _lazy=False):
+    """步骤 0–2: 读入、几何、曝光 (见模块说明)。
+    _lazy (T55p, 内部): 不复制调用者的数组; metering="fixed" 时不算整幅曝光 (ex.H = None, 由分条管线按行条计算)。"""
     from .photo import Photo, read_photo
     photo = read_photo(image) if _is_path(image) else image if isinstance(image, Photo) else None
-    lin, meta = load_image(photo if photo is not None else image, encoding, _own=_is_path(image))
+    st = {} if _lazy else None
+    lin, meta = load_image(photo if photo is not None else image, encoding, _own=_is_path(image), _status=st)
+    own = True if st is None else st["own"]
     source = photo.without_pixels() if photo is not None else None
     del photo
     if output_px is not None and output_px != max(lin.shape[:2]):
-        lin = resize_long(lin, int(output_px))
+        lin, own = resize_long(lin, int(output_px)), True
     mono_in = lin.ndim == 2
     rgb = np.repeat(lin[..., None], 3, -1) if mono_in else lin
+    own = own or mono_in
+    del lin
     h, w = rgb.shape[:2]
     px_um = format_long_mm(format) * 1000.0 / max(h, w)
     f = _film(film)
     em = derive(f, developer, grain_scale)
     resp, rinfo = layer_response(f, filter, filter_compensate)
-    E = None                                              # (h, w, k) 相对曝光 (中灰 0.18); T55k: 按行条计算 (逐像素, 结果相同)
-    for r0 in range(0, h, EXPOSE_ROWS):
-        e = resp(rgb[r0:r0 + EXPOSE_ROWS])
-        if E is None:
-            E = np.empty((h, w) + e.shape[2:])
-        E[r0:r0 + EXPOSE_ROWS] = e
-        del e
+    E = None
+    if not (_lazy and metering == "fixed"):
+        E = _relative_exposure(rgb, resp)
     if metering == "average":
         key = float(np.exp(np.mean(np.log(np.clip(E.mean(-1), 1e-4, None)))))
     elif metering == "fixed":
@@ -513,18 +537,43 @@ def expose(image, film="kodak_trix_400", developer=None, grain_scale=1.0, format
         raise ValueError("metering: 'fixed' / 'average'")
     H_grey = 10.0 / f.ei                                  # 18% 灰的曝光 (lux·s)
     scale = H_grey / key * 2.0 ** float(exposure_ev)
-    if f.is_bw:
-        H = E[..., 0] * scale
-    else:                                                 # T55k: 原位 (同一逐元素乘法)
-        H = E; H *= scale
-    del E
+    H = None
+    if E is not None:
+        if f.is_bw:
+            H = E[..., 0] * scale
+        else:                                             # T55k: 原位 (同一逐元素乘法)
+            H = E; H *= scale
+        del E
     # T55m: 照片的中灰 (线性 0.18 = 码值 118) 在该片上的曝光 (每层; 含滤镜、测光与曝光补偿): grain 模式里该片的印片位置以它为锚
     H_photo_grey = (resp(np.full((1, 1, 3), GREY))[0, 0] * scale).tolist()
     info = dict(film=f.key, film_name=f.name, developer=em.developer.key, grain_scale=em.grain_scale, format=format,
                 px_um=px_um, shape=(h, w), exposure_ev=exposure_ev, metering=metering, metering_key=key, H_grey_lux_s=H_grey,
                 filter=rinfo, emulsion=em.describe(), mono_input=mono_in, input=meta, H_photo_grey=H_photo_grey)
     gamut = source.output_matrix("grain") if (source is not None and source.wide and not mono_in) else None
-    return Exposure(rgb, H, px_um, em, format, mono_in, info, source, gamut)
+    return Exposure(rgb, H, px_um, em, format, mono_in, info, source, gamut, resp, scale, own)
+
+
+def _relative_exposure(rgb, resp):
+    """(h, w, k) 相对曝光 (中灰 0.18); T55k: 按行条计算 (逐像素, 结果相同)。"""
+    E = None
+    h = rgb.shape[0]
+    for r0 in range(0, h, EXPOSE_ROWS):
+        e = resp(rgb[r0:r0 + EXPOSE_ROWS])
+        if E is None:
+            E = np.empty((h,) + rgb.shape[1:2] + e.shape[2:])
+        E[r0:r0 + EXPOSE_ROWS] = e
+        del e
+    return E
+
+
+def _full_exposure(ex):
+    """T55p: 惰性的 Exposure (expose(_lazy=True)) 补算整幅曝光 H (= expose 的同一运算)。"""
+    E = _relative_exposure(ex.rgb, ex.resp)
+    if ex.emulsion.film.is_bw:
+        H = E[..., 0] * ex.scale
+    else:
+        H = E; H *= ex.scale
+    return H
 
 
 def finish(ex, rr, mode="grain", scanner_key=None):
@@ -806,17 +855,20 @@ def _software_patched(d, rc, d_old, sc, mono, ccd_axis=0):
     return out
 
 
-def lab_anchor(ex, Dm, timing="auto"):
+def lab_anchor(ex, Dm, timing="auto", g=None):
     """冲印店定光: 每层底片密度的锚点 m (该密度印成码值 118)。full 与 grain 模式共用 (T55j 起 grain 模式的颗粒传递不再用它)。
     timing "auto": 冲印店自动定光 (同 filmlab T47 的预扫), 只校正曝光、保持中性平衡 (T55j): 黑白 = 无颗粒密度的整帧平均;
         彩色 = 该片中性灰在曝光 H* 下的三层密度, H* 使其 BT.601 加权密度等于整帧平均密度的同一加权 (颜色不随画面内容变)。
         依据: RPL 32 帧彩负的扫描, 整帧平均颜色保留 (ln R/G 中位 +0.26、ln B/G −0.26), 中性墙接近中性 (+0.04 / −0.09);
         灰世界分数 a = −0.07 ± 0.05 (R/G)、−0.17 ± 0.06 (B/G) (validation/t55j_fixes.py)。
     "greyworld": 每层各自把整帧平均印成中灰 (= 灰世界自动色彩平衡; T55b–T55i 的 "auto", 只为对照)。
-    "fixed": 测光中灰 (H = 10/EI) 的平均密度。"""
+    "fixed": 测光中灰 (H = 10/EI) 的平均密度。
+    g (T55p): 已算好的整帧平均 Dm.reshape(-1, layers).mean(0) (分条管线), 此时 Dm 可为 None。"""
     em = ex.emulsion
-    layers = Dm.shape[-1]
-    g = Dm.reshape(-1, layers).mean(0)
+    if g is None:
+        layers = Dm.shape[-1]
+        g = Dm.reshape(-1, layers).mean(0)
+    layers = len(g)
     if timing == "greyworld" or (timing == "auto" and layers == 1):
         return g
     if timing == "auto":
@@ -883,18 +935,19 @@ def finish_lab(ex, rr, aux=None, mode="grain", lab="rpl_noritsu", timing="auto",
         raise ValueError("mode: 'grain' / 'full'")
     # grain 模式作用在照片显示出来的样子上: 线性值 > 1 (HDR 输入) 显示为白, 按 1 处理 (否则中性限制会把 HDR 高光压暗、改变影调)
     G = ex.gamut
+    rel_rgb = release and ex.own                                         # T55p: 调用者的数组 (ex.own = False) 不原位改写
     if G is not None:
         # T55l: 广色域照片 (Display P3 / Adobe RGB / ProPhoto / RAW): 显示出来的样子 = 照片自己色彩空间里截到 0–1;
         # 工作空间 (线性 sRGB 原色) 里这些颜色可以 < 0 或 > 1, 原样保留 (颗粒因子逐通道乘上去, 写文件时回到照片的空间)
         Gi = np.linalg.inv(G)
-        if not release:
+        if not rel_rgb:
             rgb = rgb.copy()
         for r0 in range(0, h, EXPOSE_ROWS):                              # 按行条原位 (内存)
             x = rgb[r0:r0 + EXPOSE_ROWS] @ G.T
             np.clip(x, 0.0, 1.0, out=x)
             rgb[r0:r0 + EXPOSE_ROWS] = x @ Gi.T
         del x
-    elif release:                                                        # T55k: ex.rgb 是 load_image 自己的副本, 原位截断 (同一结果)
+    elif rel_rgb:                                                        # T55k: ex.rgb 是 load_image 自己的副本, 原位截断 (同一结果)
         rgb = np.clip(rgb, 0.0, 1.0, out=rgb)
     else:
         rgb = np.clip(rgb, 0.0, 1.0)
@@ -1110,7 +1163,29 @@ def apply_to_image(image, film="kodak_trix_400", developer=None, grain_scale=1.0
     t0 = time.time()
     if scanner == "auto":                                        # 一家完整的冲印店: 影调与空间传递来自同一家
         scanner = LAB_SCANNER.get(lab)
-    ex = expose(image, film, developer, grain_scale, format, output_px, exposure_ev, metering, filter, filter_compensate, encoding)
+    ex = expose(image, film, developer, grain_scale, format, output_px, exposure_ev, metering, filter, filter_compensate, encoding,
+                _lazy=True)
+    sc = get_scanner(scanner)
+    grid = scan_grid(ex.rgb.shape, ex.px_um, format, sc, film_gauge)
+    from . import stream
+    if stream.eligible(ex, mode, lab, grain_density, keep_render, sc, grid, method, metering):
+        # T55p: 分条管线 (曝光、原生网格的渲染、冲印店影调与软件都按行条; 与下面的整幅路径逐位相同, 峰值内存小得多)
+        ex.info["scan_grid"] = grid
+        shp = tuple(grid["shape_native"])
+        nw = auto_workers(_worker_kind(ex.emulsion, shp, grid["px_native"], method), workers)
+        t1 = time.time()
+        res, info2 = stream.run(ex, sc, grid, seed, method, nw, timing, lab)
+        t2 = time.time()
+        info = dict(ex.info, **info2)
+        info["seconds"] = dict(exposure=t1 - t0, grain=t2 - t1, finish=0.0, total=time.time() - t0)
+        params = dict(film=ex.info["film"], developer=ex.info["developer"], grain_scale=grain_scale, format=format, mode=mode,
+                      filter=filter, exposure_ev=exposure_ev, seed=seed, output_px=output_px, lab=lab, scanner=scanner, timing=timing)
+        if nw > 1:
+            from .render import _trim
+            _trim()
+        return GrainImage(res, info, None, ex.source, params)
+    if ex.H is None:
+        ex.H = _full_exposure(ex)
     aux = None
     H = ex.H
     if lab is not None and mode == "grain" and grain_density == "photo":     # T55b/c 的做法 (只为对照)
@@ -1120,8 +1195,6 @@ def apply_to_image(image, film="kodak_trix_400", developer=None, grain_scale=1.0
     elif grain_density not in ("film", "lab_negative", "film_print", "photo"):
         raise ValueError("grain_density: 'film' / 'lab_negative' / 'film_print' / 'photo'")
     t1 = time.time()
-    sc = get_scanner(scanner)
-    grid = scan_grid(ex.rgb.shape, ex.px_um, format, sc, film_gauge)
     if grid is not None:                                         # T55e: 线阵 CCD 在原生间距上采样 (像素孔径 = 原生像素)
         ex.info["scan_grid"] = grid
         shp = tuple(grid["shape_native"])

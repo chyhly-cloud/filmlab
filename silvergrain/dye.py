@@ -92,6 +92,22 @@ def develop_probability(spec: GrainSpec, c: int, H, a):
     return 1.0 - (1.0 - f) * (1.0 - hit), f
 
 
+def _develop_probability_col(spec: GrainSpec, c: int, H, a, q):
+    """T55p: develop_probability(spec, c, H, a)[0][..., q] —— 同一逐元素运算 (标量因子 (φ·a_eff)[q]、(1 − f)[q] 与整表的广播
+    逐位相同), 只算一个尺寸档, 不建 (…, Q) 的整表 (每个染料条带少约 0.25 GB)。"""
+    from scipy.special import gammainc
+    f = 1.0 - np.exp(-a / spec.fog_area_um2[c])
+    if spec.eta_beta:
+        a_eff = a * (a / spec.eta_a0_um2) ** spec.eta_beta
+        lam = (spec.phi()[c] * a_eff)[q] * np.asarray(H)
+    else:
+        lam = (spec.phi()[c] * a)[q] * np.asarray(H)
+    hit = gammainc(PHOTONS_R, lam, out=lam)                           # 以下原位: 1 − (1 − f_q)(1 − hit)
+    np.subtract(1.0, hit, out=hit)
+    hit *= (1.0 - f)[q]
+    return np.subtract(1.0, hit, out=hit)
+
+
 def layer_curves(spec: GrainSpec, c: int, H, reversal=False):
     """名义净密度 D(H) 与 48 µm 孔径 RMS 颗粒度 σ(H) (解析)。
     每亚群: 晶体总数按涂布堆积 (方差 S0 × 期望), 尺寸独立抽取, 显影独立 (二项), 每晶体产量随机 (cv) →
@@ -163,19 +179,31 @@ def apply_dye_grain(spec: GrainSpec, tgt, px_um, rng, reversal=False, strength=1
     for c in layers:
         lh, Dt = _state_table(spec, c, rev)
         order = np.argsort(Dt, kind="stable")
-        d = np.clip(tgt[..., c], 0, None)
         Dmax = Dt.max()
-        Heff = 10.0 ** np.interp(np.minimum(d, Dmax), Dt[order], lh[order])
-        rho = np.maximum(d / Dmax, 1.0)
         if spec.cloud_L_um is not None or spec.yield_cv:
+            # T55p: 同一逐元素运算, 只是临时数组用完即放、ρ 到最后才算 (tgt[..., c] 在本层结束前不变; 每个条带的峰值内存)
+            Heff = np.minimum(np.clip(tgt[..., c], 0, None), Dmax)
+            Heff = 10.0 ** np.interp(Heff, Dt[order], lh[order])
             fluct, floor = _layer_fluct_t46(spec, c, Heff, area, shape, rng, rev, px_um)
-            fluct *= rho * strength * factor
+            del Heff
+            rho = np.clip(tgt[..., c], 0, None)                     # ρ = max(d / Dmax, 1); fluct *= ρ · strength · factor
+            rho /= Dmax
+            np.maximum(rho, 1.0, out=rho)
+            rho *= strength
+            rho *= factor
+            fluct *= rho
+            del rho
             if spec.single_layer:
                 for k in range(3):
                     tgt[..., k] = np.clip(tgt[..., k] + fluct, floor, None)
             else:
-                tgt[..., c] = np.clip(tgt[..., c] + fluct, floor, None)
+                np.add(tgt[..., c], fluct, out=fluct)
+                tgt[..., c] = np.clip(fluct, floor, None, out=fluct)
+            del fluct
             continue
+        d = np.clip(tgt[..., c], 0, None)
+        Heff = 10.0 ** np.interp(np.minimum(d, Dmax), Dt[order], lh[order])
+        rho = np.maximum(d / Dmax, 1.0)
         fluct = np.zeros(shape)
         floor = 0.0
         for n, w, a, v, m in _nodes(spec, c):
@@ -217,23 +245,42 @@ def _layer_fluct_t46(spec: GrainSpec, c, Heff, area, shape, rng, rev, px_um):
     cv2 = spec.yield_cv ** 2
     sig = cloud_sigma_um(spec, c)
     for k, (n, w, a, v, m) in enumerate(_nodes(spec, c)):
-        p, f = develop_probability(spec, c, Heff, a)
+        f = 1.0 - np.exp(-a / spec.fog_area_um2[c])                 # = develop_probability(...)[1]
         if rev:
-            p, f = 1.0 - p, np.zeros_like(f)
+            f = np.zeros_like(f)
         floor -= n * float((w * m * f).sum())
-        M = _packed_counts(n * area, spec.packing_s0[c], shape, rng)
-        rest, cum = M, 0.0
+        rest = _packed_counts(n * area, spec.packing_s0[c], shape, rng)
+        cum = 0.0
         fk = np.zeros(shape)
         for q in range(len(w)):
-            cq = rest if q == len(w) - 1 else rng.binomial(rest, min(w[q] / max(1.0 - cum, 1e-12), 1.0))
-            rest = rest - cq; cum += w[q]
-            pq = np.clip(p[..., q], 0.0, 1.0)
+            # T55p: 与 T46 同一运算与同一随机数顺序; 原位计算、用完即放 (每个条带少约 0.1 GB)
+            if q == len(w) - 1:
+                cq, rest = rest, None
+            else:
+                cq = rng.binomial(rest, min(w[q] / max(1.0 - cum, 1e-12), 1.0))
+                rest -= cq
+            cum += w[q]
+            pq = _develop_probability_col(spec, c, Heff, a, q)          # 每档现算 (逐位同 p[..., q])
+            if rev:
+                np.subtract(1.0, pq, out=pq)
+            np.clip(pq, 0.0, 1.0, out=pq)
             N = rng.binomial(cq, pq)
+            del cq
             if cv2 > 0:
-                Y = rng.gamma(N / cv2, m[q] * cv2)            # N 个晶体的总产量: 均值 N·m, 方差 N·m²·cv²
+                sh = N / cv2
+                del N
+                Y = rng.gamma(sh, m[q] * cv2)                 # N 个晶体的总产量: 均值 N·m, 方差 N·m²·cv²
+                del sh
             else:
                 Y = N * m[q]
-            fk += (Y - n * area * w[q] * pq * m[q]) / area
+                del N
+            pq *= n * area * w[q]                             # fk += (Y − n·area·w_q·p_q·m_q) / area
+            pq *= m[q]
+            np.subtract(Y, pq, out=pq)
+            del Y
+            pq /= area
+            fk += pq
+            del pq
         s = sig[k] / px_um
         fluct += gaussian_filter(fk, s) if s > 0.3 else fk
     return fluct, floor

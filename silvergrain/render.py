@@ -162,29 +162,50 @@ def _log_range(H, rows=STRIP_ROWS):
     return lo, hi
 
 
-def render_silver_gaussian(spec, H, px_um, seed, psf_um=0.0, workers=1):
-    """显式银粒的二阶统计等价场 (对数正态; 见模块说明)。返回每像素银层透射率 (与 silver.render_silver 同义)。
-    T55k: 按 STRIP_ROWS 行分条计算 (每条只对本条出现的曝光档做相关, 相关窗取自整幅噪声的对称延拓 = scipy 的 "reflect"),
-    workers > 1 时多线程; 与整幅一次计算的 T55j 版本 (_render_silver_gaussian_whole) 逐位相同。"""
-    from concurrent.futures import ThreadPoolExecutor
-    H = np.asarray(H, float)
-    lv, L = gaussian_levels(spec, H, px_um, psf_um)
-    rng = np.random.default_rng([int(seed) & 0xFFFFFFFF, 55])
-    noise = rng.standard_normal(H.shape).astype(np.float32)
-    kers = [x[2].astype(np.float32) for x in L]
-    r = max(k.shape[0] // 2 for k in kers)
-    noise = np.pad(noise, r, mode="symmetric")                       # = scipy.ndimage 的 "reflect" 边界
-    rho = np.array([float((_pad_to(L[j][2], L[j + 1][2]) * _pad_to(L[j + 1][2], L[j][2])).sum()) for j in range(len(lv) - 1)])
-    s_lv = np.array([x[1] for x in L])
-    lt, Dt = silver_curve_table(spec)
-    scale = silver.density_scale(spec)
-    out = np.empty(H.shape)
-    h, w = H.shape
+NOISE_ROWS = 512                # T55p: 白噪声按行块抽取 (同一随机数流, 逐位相同; 不建整幅 float64 噪声)
 
-    def strip(r0):
+
+def _padded_noise(rng, shape, r):
+    """rng.standard_normal(shape).astype(float32) 再按 "symmetric" 延拓 r 个像素 (= np.pad(…, r, mode="symmetric"))。
+    T55p: 按行块抽取 (Generator 按 C 顺序逐个取数, 分块与整块的数列相同), 直接写进延拓后的数组, 峰值内存只有一份 float32。"""
+    h, w = shape
+    P = np.empty((h + 2 * r, w + 2 * r), np.float32)
+    for r0 in range(0, h, NOISE_ROWS):
+        n = min(NOISE_ROWS, h - r0)
+        P[r + r0:r + r0 + n, r:r + w] = rng.standard_normal((n, w)).astype(np.float32)
+    if r == 0:
+        return P
+    if r <= h and r <= w:                                               # 对称延拓 (含边缘像素本身), 先行后列 (同 np.pad)
+        P[:r, r:r + w] = P[2 * r - 1:r - 1:-1, r:r + w]
+        P[r + h:, r:r + w] = P[r + h - 1:h - 1:-1, r:r + w]
+        P[:, :r] = P[:, 2 * r - 1:r - 1:-1]
+        P[:, r + w:] = P[:, r + w - 1:w - 1:-1]
+        return P
+    return np.pad(np.ascontiguousarray(P[r:r + h, r:r + w]), r, mode="symmetric")   # 图比延拓还窄: np.pad 的多次反射
+
+
+class _SilverGaussian:
+    """T55p: closed_form 的准备 (曝光档、核、白噪声) 与逐条计算, render_silver_gaussian 与分条管线 (stream.py) 共用。"""
+
+    def __init__(self, spec, H, px_um, seed, psf_um=0.0):
+        self.lv, L = gaussian_levels(spec, H, px_um, psf_um)
+        rng = np.random.default_rng([int(seed) & 0xFFFFFFFF, 55])
+        self.kers = [x[2].astype(np.float32) for x in L]
+        self.r = max(k.shape[0] // 2 for k in self.kers)
+        self.noise = _padded_noise(rng, np.shape(H), self.r)            # = scipy.ndimage 的 "reflect" 边界
+        lv = self.lv
+        self.rho = np.array([float((_pad_to(L[j][2], L[j + 1][2]) * _pad_to(L[j + 1][2], L[j][2])).sum()) for j in range(len(lv) - 1)])
+        self.s_lv = np.array([x[1] for x in L])
+        self.lt, self.Dt = silver_curve_table(spec)
+        self.scale = silver.density_scale(spec)
+        self.shape = np.shape(H)
+
+    def strip(self, Hs, r0):
+        """原生网格第 r0 行起的一条 (曝光 Hs) → 银层透射率。"""
         from scipy.ndimage import correlate
-        r1 = min(h, r0 + STRIP_ROWS)
-        Hs = H[r0:r1]
+        lv, noise, r = self.lv, self.noise, self.r
+        w = self.shape[1]
+        r1 = r0 + Hs.shape[0]
         lh = np.clip(np.log10(np.clip(Hs, 1e-12, None)), lv[0], lv[-1])
         t = (lh - lv[0]) / GAUSS_DLOGH
         i0 = np.minimum(np.floor(t).astype(np.int64), len(lv) - 2)
@@ -192,16 +213,30 @@ def render_silver_gaussian(spec, H, px_um, seed, psf_um=0.0, workers=1):
         acc = np.zeros(Hs.shape, np.float64)
         for j in np.unique(np.concatenate([i0.ravel(), i0.ravel() + 1])):
             sel0 = i0 == j; sel1 = (i0 + 1) == j
-            k = kers[j]; rk = k.shape[0] // 2
+            k = self.kers[j]; rk = k.shape[0] // 2
             win = noise[r0 + r - rk:r1 + r + rk, r - rk:w + r + rk]
             field = correlate(win, k, mode="reflect")[rk:rk + (r1 - r0), rk:rk + w]
             acc[sel0] += (1.0 - wt[sel0]) * field[sel0]
             acc[sel1] += wt[sel1] * field[sel1]
             del field
-        z = acc / np.sqrt((1 - wt) ** 2 + wt ** 2 + 2 * wt * (1 - wt) * rho[i0])
-        sv = (1 - wt) * s_lv[i0] + wt * s_lv[i0 + 1]
-        ET = 10.0 ** -(np.interp(np.log10(np.clip(Hs, 1e-30, None)), lt, Dt) / scale)
-        out[r0:r1] = np.clip(ET * np.exp(sv * z - 0.5 * sv * sv), 1e-12, 1.0)
+        z = acc / np.sqrt((1 - wt) ** 2 + wt ** 2 + 2 * wt * (1 - wt) * self.rho[i0])
+        sv = (1 - wt) * self.s_lv[i0] + wt * self.s_lv[i0 + 1]
+        ET = 10.0 ** -(np.interp(np.log10(np.clip(Hs, 1e-30, None)), self.lt, self.Dt) / self.scale)
+        return np.clip(ET * np.exp(sv * z - 0.5 * sv * sv), 1e-12, 1.0)
+
+
+def render_silver_gaussian(spec, H, px_um, seed, psf_um=0.0, workers=1):
+    """显式银粒的二阶统计等价场 (对数正态; 见模块说明)。返回每像素银层透射率 (与 silver.render_silver 同义)。
+    T55k: 按 STRIP_ROWS 行分条计算 (每条只对本条出现的曝光档做相关, 相关窗取自整幅噪声的对称延拓 = scipy 的 "reflect"),
+    workers > 1 时多线程; 与整幅一次计算的 T55j 版本 (_render_silver_gaussian_whole) 逐位相同。"""
+    from concurrent.futures import ThreadPoolExecutor
+    H = np.asarray(H, float)
+    sg = _SilverGaussian(spec, H, px_um, seed, psf_um)
+    out = np.empty(H.shape)
+    h = H.shape[0]
+
+    def strip(r0):
+        out[r0:r0 + STRIP_ROWS] = sg.strip(H[r0:r0 + STRIP_ROWS], r0)
 
     starts = range(0, h, STRIP_ROWS)
     if workers > 1:
