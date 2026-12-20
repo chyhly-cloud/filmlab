@@ -518,9 +518,11 @@ def expose(image, film="kodak_trix_400", developer=None, grain_scale=1.0, format
     else:                                                 # T55k: 原位 (同一逐元素乘法)
         H = E; H *= scale
     del E
+    # T55m: 照片的中灰 (线性 0.18 = 码值 118) 在该片上的曝光 (每层; 含滤镜、测光与曝光补偿): grain 模式里该片的印片位置以它为锚
+    H_photo_grey = (resp(np.full((1, 1, 3), GREY))[0, 0] * scale).tolist()
     info = dict(film=f.key, film_name=f.name, developer=em.developer.key, grain_scale=em.grain_scale, format=format,
                 px_um=px_um, shape=(h, w), exposure_ev=exposure_ev, metering=metering, metering_key=key, H_grey_lux_s=H_grey,
-                filter=rinfo, emulsion=em.describe(), mono_input=mono_in, input=meta)
+                filter=rinfo, emulsion=em.describe(), mono_input=mono_in, input=meta, H_photo_grey=H_photo_grey)
     gamut = source.output_matrix("grain") if (source is not None and source.wide and not mono_in) else None
     return Exposure(rgb, H, px_um, em, format, mono_in, info, source, gamut)
 
@@ -690,6 +692,120 @@ def _mean_fix(y1, b, delta, g):
     return y1 / np.where(R > 0, R, 1.0)[gidx].reshape(y1.shape)
 
 
+# T55m: 被截断的照片通道。码值 ≥ 255 − tol (8 位 255、16 位 65535、截到显示范围后 ≥ 1 的线性值) 或 ≤ tol 时, 照片只说明
+# "至少这么亮" / "至多这么暗"。与显示影调一致的印片位置不是一个点, 而是半直线 u ≥ T⁻¹(255) (或 u ≤ T⁻¹(0))。
+CLIP_CODE_TOL = 1e-6
+_V_HI = float(srgb_decode((255.0 - CLIP_CODE_TOL) / 255.0))
+_V_LO = float(srgb_decode(CLIP_CODE_TOL / 255.0))
+
+
+def _clip_sites(hi, lo, Dm_c, m_c):
+    """T55m: 被截断的像素 (行, 列) 与该片自己的印片位置 u_film = D̄ − m (只存这些像素; 稀疏)。"""
+    out = {}
+    for side, mask in (("hi", hi), ("lo", lo)):
+        r, cc = np.nonzero(mask)
+        out[side] = (r, cc, Dm_c[r, cc] - m_c)
+    return out
+
+
+CLIP_ANCHOR = "photo"          # T55m: "photo" (默认) / "lab" (冲印店定光的锚 m = lab_anchor, 即 T55d 的印片位置; 只为对照) /
+                               #   "off" (不处理截断, = T55j–T55l; 只为对照)
+
+
+def clip_anchor(ex, m_lab):
+    """T55m: 截断像素上该片印片位置 u_film = D̄ − m_c 的锚 (每层)。"photo": 照片的中灰 (线性 0.18, 码值 118, u_p = 0) 在该片上的
+    平均密度 —— 该片的密度轴与照片的影调轴在同一点对齐 (含滤镜、测光、曝光补偿), 不随画面内容与定光变。"lab": 冲印店定光的锚
+    (T55d 的印片位置; 自动定光时随整帧平均变, 例如大片过曝的画面把锚推高、该片把亮部印暗)。"""
+    if CLIP_ANCHOR == "lab":
+        return np.atleast_1d(np.asarray(m_lab, float))
+    if CLIP_ANCHOR == "off":
+        return None
+    if CLIP_ANCHOR != "photo":
+        raise ValueError("CLIP_ANCHOR: 'photo' / 'lab' / 'off'")
+    Hg = np.asarray(ex.info["H_photo_grey"], float)
+    em = ex.emulsion
+    return np.atleast_1d(np.asarray(em.mean_density(Hg[0] if em.film.is_bw else Hg), float))
+
+
+def _clipped_factor(fc, u, delta, g, sites):
+    """T55m: 被截断的通道, 印片位置取 "与照片显示影调一致的位置里离该片自己的印片位置最近的一个":
+    白端 u = max(u_p, u_film), 黑端 u = min(u_p, u_film) (负片: u 越大印得越亮)。只改 u_film 在一致区间之内的像素
+    (该片自己就把它印成纸白 / 纸黑); 其余像素与 T55j 逐位相同。平均修正按这些像素自己的系综 (同 _mean_fix)。
+    原位改 fc, 返回 (行, 列, 原来的 fc) 与计数。"""
+    rs, cs, old, cnt = [], [], [], {}
+    for side, (r, cc, uf) in sites.items():
+        cnt[f"n_{side}"] = int(r.size)
+        if r.size == 0:
+            cnt[f"changed_{side}"] = 0
+            continue
+        up = u[r, cc]
+        sel = uf > up if side == "hi" else uf < up
+        cnt[f"moved_{side}"] = int(sel.sum())
+        cnt[f"changed_{side}"] = 0
+        if not sel.any():
+            continue
+        r, cc, uu = r[sel], cc[sel], uf[sel]
+        dd = delta[r, cc]
+        y1 = _mean_fix(g(uu + dd), uu, dd, g)
+        y0 = g(uu)
+        new = np.where(y0 > EPS, y1 / np.maximum(y0, EPS), 1.0)
+        o = fc[r, cc]
+        ch = new != o                                    # 黑端: g(u ≤ T⁻¹(0)) = 0, 因子本来就是 1, 不变
+        cnt[f"changed_{side}"] = int(ch.sum())
+        if not ch.any():
+            continue
+        rs.append(r[ch]); cs.append(cc[ch]); old.append(o[ch])
+        fc[r[ch], cc[ch]] = new[ch]
+    if not rs:
+        return None, cnt
+    return (np.concatenate(rs), np.concatenate(cs), np.concatenate(old)), cnt
+
+
+def _software_radius(sc, mono):
+    """T55m: 冲印店软件的作用半径 (输出像素, 切比雪夫距离): 3 抽头锐化 1, 高斯 (USM / 色度) 8σ (尾巴 < e^−32)。"""
+    R = 1 if (sc.sharpen_kx or sc.sharpen_ky) else 0
+    s = sc.usm_sigma_px if (sc.usm_amount > 0 and sc.usm_sigma_px >= 0.05) else 0.0
+    if not mono and sc.chroma_sigma_px >= 0.05:
+        s = max(s, sc.chroma_sigma_px)
+    return R + int(np.ceil(8.0 * s))
+
+
+SOFTWARE_TILE = 256            # T55m: 截断像素附近重算冲印店软件的块大小 (只影响速度)
+
+
+def _software_patched(d, rc, d_old, sc, mono, ccd_axis=0):
+    """T55m: 冲印店软件作用于 d (编码差, 已含截断像素的新值)。rc = (行, 列) 是改了的像素, d_old 是它们原来的值。
+    整幅先按原来的值计算 (与 T55j–T55l 逐位相同), 再在改了的像素的作用半径之内, 按分块 (外加 2 倍半径的边) 用新值重算
+    覆盖。作用半径之外的像素逐位不变 (8σ 之外高斯的尾巴 < e^−32, 忽略)。"""
+    if rc is None or rc[0].size == 0:
+        return _software_consume([d], sc, mono, ccd_axis)
+    from scipy.ndimage import maximum_filter
+    r, cc = rc
+    new = d[r, cc].copy()
+    d[r, cc] = d_old
+    out = _software(d, sc, mono, ccd_axis)
+    d[r, cc] = new
+    del new
+    R = _software_radius(sc, mono)
+    h, w = d.shape[:2]
+    infl = np.zeros((h, w), np.uint8)
+    infl[r, cc] = 1
+    if R > 0:
+        infl = maximum_filter(infl, size=2 * R + 1, mode="constant")
+    infl = infl.astype(bool)
+    P, S = 2 * R + 2, SOFTWARE_TILE
+    for y0 in range(0, h, S):
+        for x0 in range(0, w, S):
+            tm = infl[y0:y0 + S, x0:x0 + S]
+            if not tm.any():
+                continue
+            wy0, wx0 = max(0, y0 - P), max(0, x0 - P)
+            sub = _software(d[wy0:min(h, y0 + S + P), wx0:min(w, x0 + S + P)].copy(), sc, mono, ccd_axis)
+            blk = sub[y0 - wy0:y0 - wy0 + tm.shape[0], x0 - wx0:x0 - wx0 + tm.shape[1]]
+            out[y0:y0 + S, x0:x0 + S][tm] = blk[tm]
+    return out
+
+
 def lab_anchor(ex, Dm, timing="auto"):
     """冲印店定光: 每层底片密度的锚点 m (该密度印成码值 118)。full 与 grain 模式共用 (T55j 起 grain 模式的颗粒传递不再用它)。
     timing "auto": 冲印店自动定光 (同 filmlab T47 的预扫), 只校正曝光、保持中性平衡 (T55j): 黑白 = 无颗粒密度的整帧平均;
@@ -799,21 +915,30 @@ def finish_lab(ex, rr, aux=None, mode="grain", lab="rpl_noritsu", timing="auto",
         if print_position == "photo":
             # T55j: 起伏 δ 属于底片 (该片自己的光谱曝光、该片的 D̄); 印片的传递属于这一点在相纸上的位置 —— grain 模式里就是
             # 照片显示出来的影调: u_p = T⁻¹(照片码值) (彩色每通道, 黑白用 BT.709 亮度)。该片印出的影调与照片相同时与 T55d 逐点相同。
+            # T55m: 被截断的通道 (码值 255 / 0) 的一致位置是半直线, 取其中离该片自己的印片位置最近的一点 (_clipped_factor);
+            # 黑白按亮度判断 (u_p 由亮度定; 只有亮度本身到 255 / 0 时 T⁻¹ 才不唯一)。该片的印片位置 u_film = D̄ − m_c 的锚 m_c
+            # 与照片的影调同一个锚: 照片的中灰 (0.18 → 码值 118 → u_p = 0) 在该片上的平均密度 (不依赖定光, 见 clip_anchor)。
+            mc = clip_anchor(ex, m)
+            info["clip_anchor"] = dict(kind=CLIP_ANCHOR, D=None if mc is None else mc.tolist())
             if f.is_bw:
                 Yd = rgb @ LUMA_709
                 code = 255.0 * srgb_encode(Yd if G is None else np.minimum(Yd, 1.0))
                 del Yd
                 up = T[0].u_of(code)[..., None]
+                clip = None if mc is None else [_clip_sites(code >= 255.0 - CLIP_CODE_TOL, code <= CLIP_CODE_TOL, Dm[..., 0], mc[0])]
                 del code
-            elif G is None:                                              # T55k: 每通道用到时再算 (同一逐元素运算), 不存三层
-                up = _LazyU(lambda c, T=T, rgb=rgb: T[c].u_of(255.0 * srgb_encode(rgb[..., c])))
-            else:                                                        # T55l: sRGB 之外的通道在色域边界上取印片位置
-                up = _LazyU(lambda c, T=T, rgb=rgb: T[c].u_of(255.0 * srgb_encode(np.minimum(rgb[..., c], 1.0))))
+            else:
+                clip = None if mc is None else [_clip_sites(rgb[..., c] >= _V_HI, rgb[..., c] <= _V_LO, Dm[..., c], mc[c]) for c in range(3)]
+                if G is None:                                            # T55k: 每通道用到时再算 (同一逐元素运算), 不存三层
+                    up = _LazyU(lambda c, T=T, rgb=rgb: T[c].u_of(255.0 * srgb_encode(rgb[..., c])))
+                else:                                                    # T55l: sRGB 之外的通道在色域边界上取印片位置
+                    up = _LazyU(lambda c, T=T, rgb=rgb: T[c].u_of(255.0 * srgb_encode(np.minimum(rgb[..., c], 1.0))))
         elif print_position == "film":                                    # T55d: 该片自己印出的位置 (只为对照)
             up = Dm - m[None, None, :]
+            clip = None
         else:
             raise ValueError("print_position: 'photo' / 'film'")
-        aux = dict(kind="film", tones=T, u=up, base=None, anchor=np.asarray(m).tolist())
+        aux = dict(kind="film", tones=T, u=up, base=None, anchor=np.asarray(m).tolist(), clip=clip)
         if release and print_position == "photo":                        # T55k: Dm 只用于定光锚点, 之后不再需要
             Dm = None
             rr.mean = None
@@ -821,6 +946,7 @@ def finish_lab(ex, rr, aux=None, mode="grain", lab="rpl_noritsu", timing="auto",
         info["anchor_D"] = aux["anchor"]; info["timing"] = timing
     elif not reversal:
         info["grain_density"] = "photo"
+    changed = None                                                       # T55m: 被截断而改了印片位置的像素
     if reversal:
         Dmin = em.curve.density_curves.min(0) if film_density else np.asarray(aux["D_min"])
         b = Dm                                                           # 正片: v = 10^−(D − D_min), 斜率 −1 (透射率本身)
@@ -835,6 +961,8 @@ def finish_lab(ex, rr, aux=None, mode="grain", lab="rpl_noritsu", timing="auto",
         fac = np.empty((h, w, layers)) if layers == 1 else None
         o = None if layers == 1 else np.empty_like(rgb)
         mean_fac = []
+        clip = aux.get("clip")
+        changed = []                                                     # T55m: 每层 (行, 列, 原来的 fc)
         for c in range(layers):
             u = aux["u"][..., c]
             g = lambda x, c=c: dec(T[c].code_of(x))
@@ -842,6 +970,12 @@ def finish_lab(ex, rr, aux=None, mode="grain", lab="rpl_noritsu", timing="auto",
             y0 = g(u)
             fc = np.where(y0 > EPS, y1 / np.maximum(y0, EPS), 1.0)
             del y1, y0
+            if clip is not None:                                         # T55m: 被截断的通道
+                ch, cnt = _clipped_factor(fc, u, delta[..., c], g, clip[c])
+                if ch is not None and layers == 3:                       # 彩色: 记下原来的输出值 (rgb · fc)
+                    ch = (ch[0], ch[1], rgb[ch[0], ch[1], c] * ch[2])
+                changed.append(ch)
+                info.setdefault("clipped", []).append(cnt)
             info.setdefault("slope_code_per_D", []).append(float(np.median(T[c].slope(u))))
             mean_fac.append(float(np.mean(fc)))
             if layers == 1:
@@ -849,6 +983,9 @@ def finish_lab(ex, rr, aux=None, mode="grain", lab="rpl_noritsu", timing="auto",
             else:                                                        # 彩色: 每层颗粒进对应通道 (= rgb * fac, 逐通道)
                 o[..., c] = rgb[..., c] * fc
             del fc, u
+        if clip is not None:
+            aux["clip"] = None
+        changed = changed if any(x is not None for x in changed) else None
         if layers == 1:
             # 黑白银粒 = 中性密度调制: 亮度 Y' = Y·k (k 对三通道相同, 色相不变)。亮的颗粒 = 该处底片密度低于平均
             # (显影晶体少于平均), 在正像上比平均亮; Y' 本身不超过冲印店影调的白 (≤ 1)。某个通道会超过正像的白 (1.0) 时,
@@ -859,7 +996,12 @@ def finish_lab(ex, rr, aux=None, mode="grain", lab="rpl_noritsu", timing="auto",
             Yp = np.clip(Yl * k, 0.0, 1.0)
             if sc is not None:                                           # 冲印店软件 (USM) 作用于亮度的变化 (编码域), 仍是中性的
                 e0 = srgb_encode(Yl)
-                Yp = np.clip(srgb_decode(np.clip(e0 + _software(srgb_encode(Yp) - e0, sc, mono=True, ccd_axis=ccd), 0.0, 1.0)), 0.0, 1.0)
+                rc = d_old = None
+                if changed is not None:                                  # T55m: 改了的像素原来的值 (同一逐元素运算)
+                    r_, c_, k_old = changed[0]
+                    rc, d_old = (r_, c_), srgb_encode(np.clip(Yl[r_, c_] * k_old, 0.0, 1.0)) - e0[r_, c_]
+                Yp = np.clip(srgb_decode(np.clip(e0 + _software_patched(srgb_encode(Yp) - e0, rc, d_old, sc, mono=True, ccd_axis=ccd),
+                                                 0.0, 1.0)), 0.0, 1.0)
                 k = np.where(Yl > EPS, Yp / np.maximum(Yl, EPS), 1.0)
             if release:                                                  # T55k: 原位 (rgb 之后不再用)
                 o = rgb; o *= k[..., None]; rgb = None; ex.rgb = None
@@ -885,8 +1027,22 @@ def finish_lab(ex, rr, aux=None, mode="grain", lab="rpl_noritsu", timing="auto",
             rgb = None; ex.rgb = None
         d = enc(o); del o
         d -= ev                                                          # T55k: 原位 (同一逐元素运算)
-        box = [d]; del d
-        d = _software_consume(box, sc, mono=False, ccd_axis=ccd)
+        rc = d_old = None
+        if changed is not None:                                          # T55m: 改了的像素 (任一通道) 原来的编码差
+            M = np.zeros(d.shape[:2], bool)
+            for ch in changed:
+                if ch is not None:
+                    M[ch[0], ch[1]] = True
+            rc = np.nonzero(M); del M
+            flat = rc[0].astype(np.int64) * d.shape[1] + rc[1]
+            d_old = d[rc].copy()
+            for c, ch in enumerate(changed):
+                if ch is not None:
+                    pos = np.searchsorted(flat, ch[0].astype(np.int64) * d.shape[1] + ch[1])
+                    d_old[pos, c] = enc(ch[2]) - ev[ch[0], ch[1], c]
+            del flat
+        del changed
+        d = _software_patched(d, rc, d_old, sc, mono=False, ccd_axis=ccd)
         d += ev; del ev
         if G is None:                                                    # 广色域: 截断在写文件时于照片自己的空间里做
             np.clip(d, 0.0, 1.0, out=d)

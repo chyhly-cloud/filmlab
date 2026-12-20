@@ -133,6 +133,31 @@ def summarize(rep):
         k = r["kscale"]
         L.append(f"T55j 闭式解阈值 {k['threshold_um']} µm (px/k): σ 比 " + "; ".join(
             f"{x['developer']} k{x['k']:g} {x['px_um']:g} µm s{x['seed']}: " + "/".join(f"{y:.3f}" for y in x["sd_ratio"]) for x in k["rows"]))
+    if "t55m" in rep:
+        r = rep["t55m"]
+        tol = r["tolerance"]
+        for film, v in r["clipped"].items():
+            L.append(f"T55m 截断的白 ({film}, 合成; 低于码值 240 的比例 HDR / LDR): " + ", ".join(
+                f"{k} {x['hdr']['below_240'] * 100:.2f}% / {x['ldr']['below_240'] * 100:.2f}%" for k, x in v.items()))
+        h = r["hp5"]
+        g = h["growth_15_07"]
+        L.append(f"T55m HP5+ σ(D) 形状 (grainifier, 6.35 µm, 名义 D_扫描 = 0.05 + 1.2·D_净; 容差 ±{tol['hp5_shape']:.0%}): " + "; ".join(
+            f"{k} 最大 |log| {m['nominal']['max_abs_log']:.2f} ({'通过' if m['pass_nominal'] else '不通过'})" for k, m in h["models"].items())
+            + f"; σ(1.5)/σ(0.7): grainifier {g['grainifier_range'][0]:.2f}–{g['grainifier_range'][1]:.2f}, RPL 真实 {g['rpl_real']:.2f}, 模型 "
+            + ", ".join(f"{k} {x:.2f}" for k, x in g["model"].items()) + f"; HP5+/Double-X 每像素中位 {h['data_ratio_median']:.2f} (模型无 Double-X)")
+        d = r["rodinal"]
+        L.append(f"T55m Rodinal / D-76 (总密度 1, 48 µm; 容差 ±{tol['rodinal']:.0%}; 与 T50 同一数据, 复查): " + ", ".join(
+            f"{k} {x['model_ratio']:.2f}/{x['measured_ratio']:.2f}" for k, x in d["rows"].items())
+            + f"; 几何平均 模型 {d['geomean_model']:.2f} / 实测 {d['geomean_measured']:.2f}; 通过 {d['n_pass']}/{d['n']}")
+        c = r["colour_toe"]
+        L.append("T55m 彩负趾部 (σ(Dmin)/峰值, 峰值位置, 平台/峰值): 数据 " + "; ".join(
+            f"{k} {x['dmin_over_peak']:.2f}/{x['peak_above_dmin']:.2f}/{x['plateau_over_peak']:.2f}" for k, x in c["data"].items()))
+        for mk, res in c["models"].items():
+            L.append(f"  模型 {mk}: " + "; ".join(f"{ch} {x['dmin_over_peak']:.2f}/{x['peak_above_dmin']:.2f}/{x['plateau_over_peak']:.2f}"
+                                                 f"{'' if all(x['pass'].values()) else ' ✗'}" for ch, x in res.items()))
+        f = r["fuji"]
+        L.append(f"T55m Fuji 2005 (T46 训练行, 留一 / 公布; 容差 ±{tol['fuji']:.0%}): " + ", ".join(
+            f"{x['film']} {x['loo_model_over_official']:.2f}" for x in f["rows"].values()))
     if "filmside" in rep:
         r = rep["filmside"]
         for f, v in r["film_side"].items():

@@ -308,3 +308,80 @@ def test_closed_form_strips_equal_whole_frame():
         a = R._render_silver_gaussian_whole(sp, H, 5.8, 7)
         assert np.array_equal(a, R.render_silver_gaussian(sp, H, 5.8, 7))
         assert np.array_equal(a, R.render_silver_gaussian(sp, H, 5.8, 7, workers=3))
+
+
+def _clip_scene(n=96):
+    """左上: HDR 白 (线性 4.0, 照片截到 1); 中上: 正好 1.0 (8 位 255); 右上: 0.5; 下半: 中灰与纯黑条。"""
+    img = np.full((2 * n, 3 * n, 3), 0.18)
+    img[:n, :n] = 4.0
+    img[:n, n:2 * n] = 1.0
+    img[:n, 2 * n:] = 0.5
+    img[n + 30:n + 50, :] = 0.0
+    return img
+
+
+def _with_anchor(anchor, *a, **k):
+    from silvergrain import image as I
+    old = I.CLIP_ANCHOR
+    I.CLIP_ANCHOR = anchor
+    try:
+        return sg.apply_to_image(*a, **k)
+    finally:
+        I.CLIP_ANCHOR = old
+
+
+@pytest.mark.parametrize("film", ["kodak_trix_400", "kodak_portra_400"])
+def test_clipped_white_uses_film_print_position(film):
+    """T55m: 照片码值 255 只说明 "至少这么亮"。该片自己把它印到纸白以外 (HDR 区) 时, 用该片的印片位置: 暗的颗粒点大幅减少;
+    未截断的像素不变 (无扫描仪时逐位相同; 有扫描仪时只在冲印店软件的作用半径之内变)。"""
+    from scipy.ndimage import maximum_filter
+    from silvergrain.image import _software_radius, get_scanner
+    img = _clip_scene()
+    n = 96
+    kw = dict(format=3 * n * 6.0 / 1000, seed=5)
+    a = _with_anchor("off", img, film, **kw)
+    b = _with_anchor("photo", img, film, **kw)
+    ea, eb = a.encoded * 255, b.encoded * 255
+    hdr = (slice(4, n - 4), slice(4, n - 4))
+    va, vb = ea[hdr], eb[hdr]
+    assert np.mean(va < 240) > 0.01 and np.mean(vb < 240) < 0.2 * np.mean(va < 240)
+    assert b.info["clipped"][0]["changed_hi"] > 0 and b.info["clipped"][0]["changed_lo"] == 0
+    clipped = (np.clip(img, 0, 1) >= 1.0).all(-1) if film == "kodak_trix_400" else (np.clip(img, 0, 1) >= 1.0).any(-1)
+    diff = (a.linear != b.linear).any(-1)
+    R = _software_radius(get_scanner("noritsu_rpl"), mono=film == "kodak_trix_400")
+    near = maximum_filter(clipped.astype(np.uint8), size=2 * R + 1).astype(bool)
+    assert not (diff & ~near).any()
+    a0 = _with_anchor("off", img, film, scanner=None, **kw)
+    b0 = _with_anchor("photo", img, film, scanner=None, **kw)
+    d0 = (a0.linear != b0.linear).any(-1)
+    assert d0.any() and not (d0 & ~clipped).any()
+
+
+def test_clipped_black_and_partial_clips_unchanged():
+    """T55m: 码值 0 的像素输出本来就是 0 (照片 × 因子, 且 T(u ≤ T⁻¹(0)) = 0 时因子为 1), 规则在黑端不改变任何值。
+    黑白按亮度判断: 只有一个通道截断 (亮度 < 1) 的像素, u_p = T⁻¹(亮度码值) 是唯一的, 不改。"""
+    img = np.full((96, 192, 3), 0.18)
+    img[:, :64] = 0.0
+    img[:, 64:128] = (3.0, 0.6, 0.4)                         # R 截断, 亮度 < 1
+    kw = dict(format=192 * 6.0 / 1000, seed=4)
+    a = _with_anchor("off", img, "kodak_trix_400", **kw)
+    b = _with_anchor("photo", img, "kodak_trix_400", **kw)
+    assert np.array_equal(a.linear, b.linear)
+    assert b.info["clipped"][0]["n_hi"] == 0 and b.info["clipped"][0]["changed_lo"] == 0
+    c = _with_anchor("off", img, "kodak_portra_400", **kw)
+    d = _with_anchor("photo", img, "kodak_portra_400", **kw)
+    assert d.linear[:, 2:62].max() < 1e-3                     # 纯黑仍是黑 (只有色度平滑带进来的微量)
+    assert [x["changed_lo"] for x in d.info["clipped"]] == [0, 0, 0]
+    assert np.array_equal(c.linear[:, :40], d.linear[:, :40])
+
+
+def test_grain_mode_clip_rule_independent_of_timing():
+    """T55m: 截断像素的锚是照片的中灰 (不是冲印店定光), grain 模式的输出与 timing 无关 (逐位); 负责人原话的 "lab" 锚则随定光变。"""
+    img = _clip_scene(64)
+    kw = dict(format=192 * 6.0 / 1000, seed=6)
+    a = sg.apply_to_image(img, "kodak_trix_400", timing="auto", **kw)
+    b = sg.apply_to_image(img, "kodak_trix_400", timing="fixed", **kw)
+    assert np.array_equal(a.linear, b.linear)
+    c = _with_anchor("lab", img, "kodak_trix_400", timing="auto", **kw)
+    d = _with_anchor("lab", img, "kodak_trix_400", timing="fixed", **kw)
+    assert not np.array_equal(c.linear, d.linear)

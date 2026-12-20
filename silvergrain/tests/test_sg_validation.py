@@ -159,3 +159,53 @@ def test_t55i_kodak_layer_shape():
             if ch in v:
                 assert 0.8 < v[ch]["toe_ratio"] < 1.2, (k, ch)
                 assert v[ch]["high_ratio"] > 1.0, (k, ch)
+
+
+# ------------------------------------------------------------------ T55m --
+def test_t55m_evidence_is_numbers_only():
+    """证据文件只有读数与 URL (每项有来源); Fuji 与 Rodinal 两项标明不是新的独立证据。"""
+    d = refdata.load("t55m_evidence.json")
+    for k in ("hp5_grainifier", "rodinal_d76_schmidt", "fuji_2005"):
+        assert d[k]["source"].count("http") >= 1
+    for k in ("verita_200d", "shafer_decaro_1999"):
+        assert "http" in d["colour_toe"][k]["source"]
+    g = d["hp5_grainifier"]
+    assert len(g["density_scanner"]) == len(g["sigma_px_hp5"]) == len(g["sigma_px_double_x"]) == 15
+    assert "T50" in d["rodinal_d76_schmidt"]["independence"] and "T46" in d["fuji_2005"]["independence"]
+
+
+def test_t55m_hp5_grainifier_contradicts_rpl_steepness():
+    """grainifier 的 HP5+ (推冲, 另一家冲洗、另一台扫描仪) 在 RPL 留出的密度段上 σ(1.5)/σ(0.7) 只有 1.0–1.2 (扫描仪密度轴的不确定带),
+    模型 1.29, RPL 1.87: 独立数据不支持 RPL HP5+ 的陡增长 (容差 ±15% 的形状检验里模型比 grainifier 更陡, 而不是更平)。"""
+    from silvergrain.validation.t55m_evidence import hp5
+    h = hp5()
+    g = h["growth_15_07"]
+    assert g["grainifier_range"][1] < 1.2 and g["rpl_real"] > 1.8
+    m = g["model"]["database_d76"]
+    assert g["grainifier_range"][1] < m < g["rpl_real"]
+    nom = h["models"]["database_d76"]["nominal"]["model_over_data"]
+    assert nom["1.95"] > 1.1 and nom["0.35"] < 0.9                  # 模型两端都比数据陡
+    assert 0.95 < h["data_ratio_median"] < 1.15
+
+
+def test_t55m_rodinal_ratio_not_systematically_low():
+    """Rodinal / D-76 (总密度 1): 6 片的几何平均 模型 / 实测 在 ±10% 内 (Tri-X 0.84、Delta 400 0.74 偏低, T-Max 100 1.36 偏高):
+    没有系统性的低估, 所以没有理由加显影液一侧的量。"""
+    from silvergrain.validation.t55m_evidence import rodinal
+    r = rodinal()
+    assert abs(np.log(r["geomean_model_over_measured"])) < np.log(1.1)
+    assert 0.8 < r["rows"]["trix"]["model_over_measured"] < 0.9
+    assert r["n_under"] == 3
+
+
+def test_t55m_colour_toe_shape():
+    """彩负趾部: 模型 (Portra 160 / 400, Verita 式 200D) 的峰值在 Dmin 之上 0.19–0.35 (数据 0.16–0.41); 平台 / 峰值 0.79–0.86,
+    在数据范围 (0.53–0.80) 的上沿或之外 —— 与 T55i 的结论同向 (高密度模型下降得不够)。"""
+    from silvergrain.validation.t55m_evidence import colour_toe
+    c = colour_toe()
+    for mk, res in c["models"].items():
+        for ch, x in res.items():
+            assert 0.15 < x["peak_above_dmin"] < 0.45, (mk, ch)
+            assert x["plateau_over_peak"] > 0.75, (mk, ch)
+            assert all(x["pass"].values()), (mk, ch)
+    assert c["band"]["plateau_over_peak"][1] <= 0.81
