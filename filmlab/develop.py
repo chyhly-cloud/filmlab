@@ -34,8 +34,8 @@ from .engine import Engine, Params
 from .recipes import recipe
 from silvergrain.render import AUTO_MIN_PX_UM_MACRO
 
-COLOUR_CHAIN = "t46_base"
-BW_CHAIN = "t51_bw"
+COLOUR_CHAIN = "t59_base"
+BW_CHAIN = "t59_bw"
 MID_GRAY = 0.18
 METER_BIAS_EV = {"cinestill_800t": float(np.median(rawio.EI_SURVEY_EV))}     # 摄影师习惯的曝光补偿; 其他片种 0
 # 人工照明的照度上限 (量级): 办公室 300–500 lx, 精细检验台与商店橱窗 1000–2000 lx, 电视转播的体育场约 2000–2500 lx;
