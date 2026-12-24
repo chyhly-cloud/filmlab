@@ -27,6 +27,7 @@ def _parser():
     g.add_argument("--exposure", choices=["meter", "photo"],
                    help="meter = 中央重点测光 (RAW 默认); photo = 照片自己的曝光 (JPEG 等默认)")
     g.add_argument("--illuminant", help="拍摄现场光源, 例: D55 / D65 / T / BB4000 (默认自动)")
+    g.add_argument("--no-camera", action="store_true", help="RAW: 不用该机型的实测光谱敏感度 (默认有数据就用)")
     g.add_argument("--format", default="35mm", help="画幅: " + " / ".join(FILM_FORMATS) + ", 或底片长边 mm")
     g = ap.add_argument_group("冲洗与印放")
     g.add_argument("--process", help="冲洗工艺: " + " / ".join(PROCESSES))
@@ -97,7 +98,7 @@ def _research(a):
 def _photo(a):
     from .develop import develop
     r = develop(a.photo, a.recipe, size=a.size or None, ev=a.ev, over=a.over, push=a.push, exposure=a.exposure,
-                illuminant=a.illuminant, **_options(a))
+                illuminant=a.illuminant, camera=None if a.no_camera else "auto", **_options(a))
     r.save(a.out, bits=a.bits)
     return r.linear, r.report()
 

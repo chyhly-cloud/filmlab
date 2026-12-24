@@ -64,6 +64,8 @@ class Developed:
                  f"曝光: {i['exposure']}",
                  "照明: " + (f"画面中位亮度约 {L:.3g} cd/m²" if L else "没有曝光 EXIF, 绝对亮度未知")
                  + (" → 整幅日光" if i["daylight"] else "")]
+        if i["raw"]:
+            lines.append("相机: " + (f"{i['camera']}, 实测光谱敏感度 (T61)" if i["camera"] else "没有该机型的实测敏感度, 按标准观察者处理"))
         return "\n".join(lines + [self.engine.describe()])
 
 
@@ -184,7 +186,7 @@ def _read_photo(path, size, camera_curve=True):
 
 
 def develop(path, film="kodak_portra_400", *, size=3000, ev=0.0, over=0.0, push=None, exposure=None, illuminant=None, chain=None, timing=None,
-            format=None, grain=None, grain_scale=None, camera_curve=True, **params) -> Developed:
+            format=None, grain=None, grain_scale=None, camera_curve=True, camera="auto", **params) -> Developed:
     """照片 → 胶片成片。
     film        配方或胶片名 (recipes.recipe, 含 "@显影液"、"+w25" 等后缀)
     size        成片长边像素 (不放大; None = 原尺寸)
@@ -195,6 +197,7 @@ def develop(path, film="kodak_portra_400", *, size=3000, ev=0.0, over=0.0, push=
                 RAW 则按 ISO 12232, 中灰在饱和点的 10/78)
     illuminant  现场光源 ("D55" / "T" / "BB4000" …; None = 按模块说明的规则)
     camera_curve  JPEG 等: 反解相机的影调曲线 (默认); 输入本来就是场景线性或没有曲线的渲染时设 False
+    camera      RAW: "auto" = 有该机型的实测光谱敏感度就用 (T61, filmlab.camera); None = 不用; 或 camera.Camera
     format      画幅 (silvergrain.formats.FILM_FORMATS 的键); grain / grain_scale: 颗粒量 / 晶体线性尺寸倍数
     chain       指定代际 (generation.GENERATIONS; 默认自动); 其余关键字直接给 engine.Params"""
     from silvergrain.photo import RAW_EXT
@@ -237,6 +240,9 @@ def develop(path, film="kodak_portra_400", *, size=3000, ev=0.0, over=0.0, push=
             kw["scene_illuminant"], kw["scene_lights"] = _balance(kw), None
         if not raw:                                       # 相机把光源颜色拉成了中性: 乘回去
             rgb = rgb * lights.light_rgb(spectral.illuminant(kw["scene_illuminant"]))
+        if raw and camera is not None and lights.WB_REFERENCE == "D65":
+            from . import camera as cam_model
+            kw["camera"] = cam_model.for_raw(path) if camera == "auto" else camera
         kw.setdefault("timing", "gray" if bw or params.get("output") == "print" else "frame")
         for k, v in (("timing", timing), ("film_format", None if format == "35mm" else format), ("grain", grain),
                      ("grain_scale", grain_scale)):
@@ -255,6 +261,7 @@ def develop(path, film="kodak_portra_400", *, size=3000, ev=0.0, over=0.0, push=
         out = eng.render(rgb)
         info = dict(generation=gen, timing=kw["timing"], exposure=f"{note}, ×{scale:.2f}" + (f", {ev:+g} 档" if ev else ""),
                     scale=scale, scene_cd_m2=L, daylight=daylight, raw=raw, illuminant=kw.get("scene_illuminant", "raw"),
+                    camera=getattr(kw.get("camera"), "name", None),
                     size=out.shape[:2])
         return Developed(out, eng, info, photo)
     finally:

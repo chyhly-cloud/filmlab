@@ -7,8 +7,8 @@ def rp(x): x = np.clip(x, 0, None); r, g, b = x.T; return np.stack([r, g, b, np.
 
 
 def wp_lstsq(x, y, wx, wy):
-    """相对误差加权最小二乘, 白点精确 (拉格朗日乘子)。"""
-    w = 1.0 / np.maximum(y @ LUMA, 1e-6)[:, None]; X, Y = x * w, y * w; n = X.shape[1]; G = X.T @ X + 1e-6 * np.trace(X.T @ X) / n * np.eye(n)
+    """最小二乘, 白点精确 (拉格朗日乘子); 不加权, 与第一轮基线 A 的 3×3 相同。"""
+    X, Y = x, y; n = X.shape[1]; G = X.T @ X + 1e-9 * np.trace(X.T @ X) / n * np.eye(n)
     K = np.block([[G, wx[:, None]], [wx[None], np.zeros((1, 1))]]); return np.linalg.solve(K, np.vstack([X.T @ Y, wy[None]]))[:n]
 
 

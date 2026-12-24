@@ -179,6 +179,9 @@ class Params:
     # 显影液成团半径); 投影遮光截面守恒 → 特性曲线不变, 颗粒结构 ×k, Selwyn σ√A ∝ k。感光度不随 k (唯一的非物理假设)。
     # 范围 grain.GRAIN_SCALE_RANGE (0.5–3); 只在银盐颗粒路径 ("grain_silver", t45_base 及以后) 上定义。1 = 不改。
     grain_scale: float = 1.0
+    # T61 (docs/tasks/T61_CAMERA_SPECTRAL.md): 拍摄这张 RAW 的相机的实测光谱敏感度 (filmlab.camera.Camera); None = 假设相机就是
+    # CIE 标准观察者 (原行为)。只对日光白平衡的 RAW 输入有意义, 白平衡参考须为 D65 (lights.WB_REFERENCE; t59_base 等)。
+    camera: object | None = None
     # ---- 物理随机性 (variation.py): 哪一卷胶片 / 哪一次冲洗 / 第几张。roll=None 为标称值
     roll: int | None = 0
     lab: int | None = None
@@ -247,6 +250,7 @@ class Engine:
         # 拍摄光下的灰卡在相机 (RAW 日光白平衡) 中的颜色: 拍摄光源 = 白平衡参考 (或输入已白平衡) 时为中性
         self._ill_scene = lights.light_rgb(spectral.illuminant(scene_ill)) \
             if p.scene_illuminant not in ("raw", None) else np.ones(3)
+        self._scene_spec = spectral.illuminant(scene_ill or ref)
         self.M = film.exposure_response(st, scene_ill or ref, p.lens_filter)
         self.halo = self._halation_response(st, scene_ill or ref, p.lens_filter, self.v, self._back_reflect) \
             if e.halation > 0 and p.exposure_hook is None else None
@@ -531,6 +535,8 @@ class Engine:
         if p.scene_lights == "auto" and p.exposure_hook is None and min(rgb_lin.shape[:2]) >= 32:
             H, halo_src = self._expose_mixed(rgb_lin * 2.0 ** p.exposure_ev)
         else:
+            if p.camera is not None:                     # T61: 相机 → 标准观察者 (该光源下); 灰卡标定 (M_ref, _ill_scene) 本来就是标准观察者
+                rgb_lin = p.camera.observe(rgb_lin, self._scene_spec)
             H = self._expose_lin(rgb_lin, self.M)
             halo_src = self.halo(rgb_lin * 2.0 ** p.exposure_ev) if self.halo is not None else None
         if incident_sources:
@@ -601,10 +607,11 @@ class Engine:
                 method += "_xyz"                                                  # T16 诊断: 三层都在 XYZ 里
             elif method != "spectral" and "blue_xyz" in p.corrections:
                 method += "_bxyz"                                                 # T16: 蓝层在 XYZ 里非负映射
-            H += wk[..., None] * film.expose(rgb, film.exposure_response(e.stock, spec, p.lens_filter, method))
+            x = rgb if p.camera is None else p.camera.observe(rgb, spec)              # T61
+            H += wk[..., None] * film.expose(x, film.exposure_response(e.stock, spec, p.lens_filter, method))
             if src is not None:
                 src += wk[..., None] * self._halation_response(e.stock, spec, p.lens_filter, self.v,
-                                                               self._back_reflect, method)(rgb)
+                                                               self._back_reflect, method)(x)
         return np.clip(H, 1e-9, None), (np.clip(src, 0, None) if src is not None else None)
 
     def scan(self, st, chunk=1 << 17, trace=None):
