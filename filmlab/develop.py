@@ -34,8 +34,8 @@ from .engine import Engine, Params
 from .recipes import recipe
 from silvergrain.render import AUTO_MIN_PX_UM_MACRO
 
-COLOUR_CHAIN = "t59_base"
-BW_CHAIN = "t59_bw"
+COLOUR_CHAIN = "t62_base"
+BW_CHAIN = "t62_bw"
 MID_GRAY = 0.18
 METER_BIAS_EV = {"cinestill_800t": float(np.median(rawio.EI_SURVEY_EV))}     # 摄影师习惯的曝光补偿; 其他片种 0
 # 人工照明的照度上限 (量级): 办公室 300–500 lx, 精细检验台与商店橱窗 1000–2000 lx, 电视转播的体育场约 2000–2500 lx;
@@ -228,7 +228,10 @@ def develop(path, film="kodak_portra_400", *, size=3000, ev=0.0, over=0.0, push=
             scale, note = meter_scale(probe, bias), "中央重点测光" + (f" {bias:+g} 档" if bias else "")
         else:
             scale, note = (MID_GRAY * 7.8, "ISO 12232 标称感光度") if raw else (1.0, "照片自己的曝光")
-        rgb = rgb * scale * 2.0 ** ev
+        light = "light_exposure" in generation.GENERATIONS[gen][1]
+        rgb = rgb * scale if light else rgb * scale * 2.0 ** ev
+        if light and ev:                                  # T62: 多给的光只乘光量, 不当成物体更亮
+            kw["scene_ev"] = float(ev)
         # 光源
         if illuminant:
             kw["scene_illuminant"], kw["scene_lights"] = illuminant, None

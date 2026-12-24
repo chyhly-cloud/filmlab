@@ -86,6 +86,8 @@ class Params:
     paper: str | Emulsion | None = None        # None = 胶片推荐的相纸 / 拷贝片
     # ---- S0/S1 拍摄
     exposure_ev: float = 0.0                   # 相对于按包装感光度测光
+    # T62: 单张多给的光 (档), 冲印店不补 → 成片变亮。只在 "light_exposure" (t62_*) 下使用, 只乘光量
+    scene_ev: float = 0.0
     # 输入 RGB 的参考光源。默认 D55: RAW 以固定日光白平衡读入, 场景光色已包含在 RGB 里
     # (钨丝灯场景本身就是橙色的)。若输入已用相机白平衡"拉正", 设为 None = 胶片自己的平衡光源。
     # "raw" = RAW 日光白平衡下视为中性的光源 (lights.WB_REFERENCE: current 为 D55, next 为 LibRaw 实际的 D65)
@@ -313,9 +315,13 @@ class Engine:
 
     # ---- S0/S1 ----
     def _expose_lin(self, rgb, M, compensation=True):
-        if compensation:
-            rgb = rgb * 2.0 ** self.p.exposure_ev
-        H = film.expose(rgb, M)
+        g = 2.0 ** self.p.exposure_ev if compensation else 1.0
+        if "light_exposure" in self.p.corrections:       # T62: 多给的光只乘层曝光, 反射率 (光谱重建的亮度) 不变
+            H = np.clip(M(rgb) * g, 1e-9, None)
+            rgb = rgb * g
+        else:
+            rgb = rgb * g if compensation else rgb
+            H = film.expose(rgb, M)
         if self.p.exposure_hook is not None:
             H = np.clip(self.p.exposure_hook(rgb, H), 1e-9, None)
         return H
@@ -409,10 +415,15 @@ class Engine:
                 # 光晕与直接曝光用同一光源 (参考光源下 M_ref 接收的是反射率, 先乘上光源颜色); 总量用画面的多次反射核
                 halo = self.halo if actual_light else self._halo_ref()
                 src = rgb if actual_light else rgb * self._ill_ref
-                H = H + halo(src * 2.0 ** self.p.exposure_ev) * self._halo_total_multi()
+                H = H + self._halo_source(halo, src) * self._halo_total_multi()
             else:
-                H = H + self.halo(rgb * 2.0 ** self.p.exposure_ev) * self._halo_total()
+                H = H + self._halo_source(self.halo, rgb) * self._halo_total()
         return self._develop(self._log_exposure(H))
+
+    def _halo_source(self, halo, rgb):
+        """光晕源 (线性 RGB → 三层), 含曝光补偿; T62: 补偿只乘光量。"""
+        g = 2.0 ** self.p.exposure_ev
+        return halo(rgb) * g if "light_exposure" in self.p.corrections else halo(rgb * g)
 
     @property
     def _back_reflect(self):
@@ -533,12 +544,23 @@ class Engine:
             rgb_lin = lens_glare(rgb_lin, self.px_um, **(CAMERA_GLARE_T41 if "camera_glare_t41" in p.corrections
                                                            else CAMERA_GLARE))
         if p.scene_lights == "auto" and p.exposure_hook is None and min(rgb_lin.shape[:2]) >= 32:
-            H, halo_src = self._expose_mixed(rgb_lin * 2.0 ** p.exposure_ev)
+            if "light_exposure" in p.corrections:        # T62
+                g = 2.0 ** p.exposure_ev
+                H, halo_src = self._expose_mixed(rgb_lin)
+                H = np.clip(H * g, 1e-9, None)
+                halo_src = halo_src * g if halo_src is not None else None
+            else:
+                H, halo_src = self._expose_mixed(rgb_lin * 2.0 ** p.exposure_ev)
         else:
             if p.camera is not None:                     # T61: 相机 → 标准观察者 (该光源下); 灰卡标定 (M_ref, _ill_scene) 本来就是标准观察者
                 rgb_lin = p.camera.observe(rgb_lin, self._scene_spec)
             H = self._expose_lin(rgb_lin, self.M)
-            halo_src = self.halo(rgb_lin * 2.0 ** p.exposure_ev) if self.halo is not None else None
+            halo_src = self._halo_source(self.halo, rgb_lin) if self.halo is not None else None
+        if p.scene_ev:                                   # T62: 单张多给的光 (冲印店的定光基准不含它)
+            if "light_exposure" not in p.corrections:
+                raise ValueError("scene_ev 只在 light_exposure (t62_*) 下定义")
+            H = H * 2.0 ** p.scene_ev
+            halo_src = halo_src * 2.0 ** p.scene_ev if halo_src is not None else None
         if incident_sources:
             if p.exposure_hook is not None:
                 raise ValueError('Explicit incident spectra cannot be combined with exposure_hook')

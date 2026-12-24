@@ -290,6 +290,12 @@ for _g, _b in (("t59_base", "t46_base"), ("t59_bw", "t51_bw")):
         if _b in _d:
             _d[_g] = _d[_b]
     STOPS_SIZE[_g] = tuple(round(rawio.MEASURED_FLUX["lamp"][k][10] - rawio.MEASURED_FLUX["lamp"][2][10], 3) for k in range(3))
+# T62 (docs/tasks/T62_EXPOSURE_LINEARITY.md): 曝光补偿只乘光量, 不改变光谱重建时的反射率。t62_* = t59_* + light_exposure。
+for _g, _b in (("t62_base", "t59_base"), ("t62_bw", "t59_bw")):
+    GENERATIONS[_g] = (GENERATIONS[_b][0], GENERATIONS[_b][1] + ("light_exposure",), GENERATIONS[_b][2])
+    for _d in (METERING, HIGHLIGHT_RECON, MASK_PLACEMENT, RECON_COLOUR, APERTURE_RANGE, SCAN_SPATIAL, BW_PROFILES, STOPS_SIZE):
+        if _b in _d:
+            _d[_g] = _d[_b]
 GENERATIONS["next_sensor"] = GENERATIONS["next"]
 # DIR 层间抑制量按代际覆盖 (materials.DIR_AMOUNT: 档案键 → Emulsion.dir_amount); 未列出的代际不覆盖 (彩色 1.0)
 DIR_AMOUNT = {}
