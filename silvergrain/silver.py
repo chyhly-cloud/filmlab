@@ -314,13 +314,17 @@ def _render_rows(spec, H, px_um, seed, geometry, sub, count_sub, nphase, r0, r1,
                 taus[k, q] = (oy, -np.log1p(-np.clip(g * cov, 0, 1 - 1e-6)).astype(np.float32))
                 M = max(M, -oy, oy + cov.shape[-1])
     M += 1
+    # 块上下的留边取 2M: 中心在块外 (距边界 < M) 而丝团伸进本块的晶体, 整个图章也要落在缓冲区里 (T57; 只留 M 时被丢弃,
+    # 每块上下边界行的密度偏低: k = 3、2 µm 像素时 −0.025)。左右是画面边缘, 画外没有晶体, 留 M 即可。
+    MY = 2 * M
+    pad = (MY, M)
     cs = count_sub
     bB = 1.0 - np.clip(A / (dB * dB), 0, 1 - 1e-6)                    # 粗格档: 每粒 (1 − 覆盖率) = e^(−τ)
     clus = spec.cluster_mu > 0
     if margin_rows is None:
         margin_rows = int(np.ceil((M / sub) + (4 * spec.cluster_um / px_um if clus else 0))) + 1
     nr = r1 - r0
-    Hb, Wb = nr * sub + 2 * M, w * sub + 2 * M
+    Hb, Wb = nr * sub + 2 * MY, w * sub + 2 * M
     bufA = np.zeros(Hb * Wb, np.float64)
     bufB = np.zeros((nr * cs, w * cs), np.float64)
     area = px_um * px_um
@@ -332,7 +336,7 @@ def _render_rows(spec, H, px_um, seed, geometry, sub, count_sub, nphase, r0, r1,
         p = silver_develop(spec, H[r], b["a"])                         # (w, K, B)
         if clus:
             _cluster_row(spec, H, b, p, explicit, taus, -np.log(bB), rng, r, r0, nr, w, sub, cs, nphase, px_um, delta,
-                         dB, M, Wb, bufA, bufB)
+                         dB, pad, Wb, bufA, bufB)
             continue
         if r0 <= r < r1:                                               # 粗格计数 (只在本像素行内)
             for k, qq in groupsB:
@@ -356,7 +360,7 @@ def _render_rows(spec, H, px_um, seed, geometry, sub, count_sub, nphase, r0, r1,
             fy = (r - r0 + rng.random(G)) * sub
             fx = (x + rng.random(G)) * sub
             sh = rng.integers(0, spec.shapes, G)
-            ii, vv = _stamp_entries(fy, fx, sh, taus[k, q], nphase, M, Hb, Wb)
+            ii, vv = _stamp_entries(fy, fx, sh, taus[k, q], nphase, pad, Hb, Wb)
             idx.append(ii); val.append(vv)
         if idx:
             idx = np.concatenate(idx); val = np.concatenate(val)
@@ -364,7 +368,7 @@ def _render_rows(spec, H, px_um, seed, geometry, sub, count_sub, nphase, r0, r1,
             hi = int(idx.max()) + 1 if idx.size else 0
             if hi > lo:
                 bufA[lo:hi] += np.bincount(idx - lo, weights=val, minlength=hi - lo)
-    TA = np.exp(-bufA.reshape(Hb, Wb)[M:M + nr * sub, M:M + w * sub])
+    TA = np.exp(-bufA.reshape(Hb, Wb)[MY:MY + nr * sub, M:M + w * sub])
     T = TA * np.repeat(np.repeat(np.exp(-bufB), sub // cs, 0), sub // cs, 1)
     if psf_um > 0:
         from scipy.ndimage import gaussian_filter
@@ -372,35 +376,37 @@ def _render_rows(spec, H, px_um, seed, geometry, sub, count_sub, nphase, r0, r1,
     return T.reshape(nr, sub, w, sub).mean((1, 3))
 
 
-def _stamp_entries(fy, fx, s, tau_entry, nphase, M, Hb, Wb):
-    """显式银粒: 按 (形状, 亚格相位) 取丝团的微元 τ → (缓冲区展平下标, τ)。fy, fx: 晶体中心的微元坐标 (连续)。"""
+def _stamp_entries(fy, fx, s, tau_entry, nphase, pad, Hb, Wb):
+    """显式银粒: 按 (形状, 亚格相位) 取丝团的微元 τ → (缓冲区展平下标, τ)。fy, fx: 晶体中心的微元坐标 (连续);
+    pad: 缓冲区在 (上下, 左右) 的留边 (微元)。"""
     oy, tau = tau_entry
+    MY, M = pad
     hh = tau.shape[-1]
     cy = np.floor(fy).astype(np.int64); cx = np.floor(fx).astype(np.int64)
     py = np.minimum(((fy - cy) * nphase).astype(np.int64), nphase - 1)
     px = np.minimum(((fx - cx) * nphase).astype(np.int64), nphase - 1)
-    ok = (cy + oy + M >= 0) & (cy + oy + hh + M <= Hb) & (cx + oy + M >= 0) & (cx + oy + hh + M <= Wb)
+    ok = (cy + oy + MY >= 0) & (cy + oy + hh + MY <= Hb) & (cx + oy + M >= 0) & (cx + oy + hh + M <= Wb)
     if not ok.all():
         cy, cx, py, px, s = cy[ok], cx[ok], py[ok], px[ok], s[ok]
     ar = np.arange(hh)
     offs = (ar[:, None] * Wb + ar[None, :]).ravel()
-    base = (cy + oy + M) * Wb + (cx + oy + M)
+    base = (cy + oy + MY) * Wb + (cx + oy + M)
     flat = tau.reshape(-1, hh * hh)
     val = flat[(py * nphase + px) * tau.shape[2] + s]
     return (base[:, None] + offs[None, :]).ravel(), val.ravel().astype(np.float64)
 
 
-def _deposit(buf, Hb, Wb, M, fy, fx, s, tau_entry, nphase):
+def _deposit(buf, Hb, Wb, pad, fy, fx, s, tau_entry, nphase):
     """把显式银粒的 τ 累加到 buf (展平)。"""
     step = 1 << 18
     for i in range(0, len(fy), step):
-        ii, vv = _stamp_entries(fy[i:i + step], fx[i:i + step], s[i:i + step], tau_entry, nphase, M, Hb, Wb)
+        ii, vv = _stamp_entries(fy[i:i + step], fx[i:i + step], s[i:i + step], tau_entry, nphase, pad, Hb, Wb)
         if ii.size:
             lo = int(ii.min()); hi = int(ii.max()) + 1
             buf[lo:hi] += np.bincount(ii - lo, weights=vv, minlength=hi - lo)
 
 
-def _cluster_row(spec, H, b, p_row, explicit, taus, tB, rng, r, r0, nr, w, sub, cs, nphase, px_um, delta, dB, M,
+def _cluster_row(spec, H, b, p_row, explicit, taus, tB, rng, r, r0, nr, w, sub, cs, nphase, px_um, delta, dB, pad,
                  Wb, bufA, bufB):
     """Thomas 团簇: 本像素行的团中心 (泊松, 每 µm² n_tot/μ 个), 每团 Poisson(μ) 个晶体, 相对团中心高斯 σ 偏移;
     晶体按各档数目比例取尺寸, 在它实际所在像素的曝光下独立显影。显式档按丝团沉积, 粗格档计入所在粗格。"""
@@ -408,7 +414,7 @@ def _cluster_row(spec, H, b, p_row, explicit, taus, tB, rng, r, r0, nr, w, sub, 
     n = b["n"].ravel(); ntot = n.sum()
     mu, sc = spec.cluster_mu, spec.cluster_um
     if spec.cluster_mode == "developed":
-        _cluster_row_developed(spec, H, b, explicit, taus, tB, rng, r, r0, nr, w, sub, cs, nphase, px_um, delta, dB, M,
+        _cluster_row_developed(spec, H, b, explicit, taus, tB, rng, r, r0, nr, w, sub, cs, nphase, px_um, delta, dB, pad,
                                Wb, bufA, bufB)
         return
     Np = rng.poisson(ntot / mu * px_um * px_um, w)
@@ -433,7 +439,7 @@ def _cluster_row(spec, H, b, p_row, explicit, taus, tB, rng, r, r0, nr, w, sub, 
     for kk, qq in zip(*np.nonzero(explicit)):
         sel = (k == kk) & (q == qq)
         if sel.any():
-            _deposit(bufA, bufA.size // Wb, Wb, M, fy[sel], fx[sel], rng.integers(0, spec.shapes, int(sel.sum())),
+            _deposit(bufA, bufA.size // Wb, Wb, pad, fy[sel], fx[sel], rng.integers(0, spec.shapes, int(sel.sum())),
                      taus[kk, qq], nphase)
     selB = ~explicit[k, q]
     if selB.any():                                   # tB: 每粒 τ (粗格内覆盖率)
@@ -442,7 +448,7 @@ def _cluster_row(spec, H, b, p_row, explicit, taus, tB, rng, r, r0, nr, w, sub, 
         np.add.at(bufB, (by[okB], bx[okB]), tB[k[selB][okB], q[selB][okB]])
 
 
-def _cluster_row_developed(spec, H, b, explicit, taus, tB, rng, r, r0, nr, w, sub, cs, nphase, px_um, delta, dB, M,
+def _cluster_row_developed(spec, H, b, explicit, taus, tB, rng, r, r0, nr, w, sub, cs, nphase, px_um, delta, dB, pad,
                            Wb, bufA, bufB):
     """T50 显影晶体成团 (感染显影 / 银聚集): 团中心 ~ 泊松 (每 µm² Σ n p(H)/μ, H 取团中心所在像素), 每团 Poisson(μ) 颗
     显影晶体 (尺寸按 n p(H) 的比例), 相对团中心各向同性高斯 σ; 全部显影 (闭式解 _cluster_covariance 的同一过程)。"""
@@ -474,7 +480,7 @@ def _cluster_row_developed(spec, H, b, explicit, taus, tB, rng, r, r0, nr, w, su
     for kk, qq in zip(*np.nonzero(explicit)):
         sel = (k == kk) & (q == qq)
         if sel.any():
-            _deposit(bufA, bufA.size // Wb, Wb, M, fy[sel], fx[sel], rng.integers(0, spec.shapes, int(sel.sum())),
+            _deposit(bufA, bufA.size // Wb, Wb, pad, fy[sel], fx[sel], rng.integers(0, spec.shapes, int(sel.sum())),
                      taus[kk, qq], nphase)
     selB = ~explicit[k, q]
     if selB.any():

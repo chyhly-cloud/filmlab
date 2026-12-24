@@ -13,7 +13,16 @@ for _m in (_sg_constants, _sg_dye, _sg_silver):
     globals().update({_k: _v for _k, _v in vars(_m).items() if not _k.startswith("__")})
 del _m
 
+SILVER_METHOD = "explicit"      # 整帧颗粒的渲染法: "explicit" = 逐粒 (默认; 全部代际的历史行为); "closed_form" = 同一泊松模型的
+                                # 闭式协方差 (silvergrain.render.render_silver_gaussian), 只适用于像素 ≥ 2.85 µm × 粗细, 由 develop.py 判断
 SILVER_WORKERS = 1              # 整帧渲染的进程数 (按像素行分块; 结果与进程数无关); 评估脚本可改这里
+
+
+def _full_frame_render(spec, H, px_um, seed):
+    if SILVER_METHOD == "closed_form":
+        from silvergrain.render import render_silver_gaussian
+        return render_silver_gaussian(spec, H, px_um, seed)
+    return render_silver(spec, H, px_um, seed)
 
 
 def render_silver(spec, H, px_um, seed, geometry="diffuse", sub=16, count_sub=4, nphase=4, psf_um=0.0,
@@ -38,6 +47,6 @@ def apply_silver(e, spec, st, px_um, seed, strength=1.0):
     tgt = st.silver
     if tgt.ndim < 3:
         return
-    D = _sg_silver.silver_grain_density(spec, tgt[..., 1], px_um, seed, strength=strength, render=render_silver)
+    D = _sg_silver.silver_grain_density(spec, tgt[..., 1], px_um, seed, strength=strength, render=_full_frame_render)
     for c in range(3):
         tgt[..., c] = D

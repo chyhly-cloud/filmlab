@@ -3,6 +3,8 @@
 **颜色不是调出来的，是按照胶片的感光、显影、冲洗、印放、观看过程计算出来的。**
 
 换一种胶片 = 换一组材料参数；换一种冲洗 = 换一串化学步骤；计算规则永远是同一套。
+给一张照片（RAW、JPEG、HEIC、TIFF、PNG），选一种胶片，得到这卷胶片经曝光、显影、冲印店扫描（或放大机印放）之后的样子。
+
 所以"交叉冲洗""漂白旁路""推冲""CineStill"在这里都不是特效，只是把某种材料放进了某个流程。
 
 ---
@@ -12,10 +14,10 @@
 | 阶段 | 物理量 | 代码 |
 |---|---|---|
 | **S0 场景** | 光谱 (380–780nm)。RAW → 场景线性光 → 基光谱重建。可扩展近红外估算 | `rawio.py` `spectral.py` |
-| **S1 曝光** | 每层乳剂 log H = ∫ 场景 × 光源 × 镜头滤镜 × 光谱感光度。按包装 ISO 测光；乳剂散射、光晕（取决于防光晕层 / remjet）；过期胶片的灰雾曝光与感光度损失 | `film.py` `engine.py` |
+| **S1 曝光** | 每层乳剂 log H = ∫ 场景 × 光源 × 镜头滤镜 × 光谱感光度。按包装 ISO 测光；乳剂散射、光晕（取决于防光晕层 / remjet）；夜景按区域识别灯的种类，用真实光源光谱；过期胶片的灰雾曝光与感光度损失 | `film.py` `engine.py` |
 | **S2 冲洗** | 化学步骤序列作用在 卤化银 / 银 / 染料 / 成色剂 上 | `chemistry.py` |
 | **S3 底片** | 光谱透射率 = 染料光谱 + 银 (中性) + 残留卤化银 + 片基 / 橙色遮罩 (+ 未去除的 remjet) | `engine.py` |
-| **S4 印放** | 负像：放大机 (卤素灯 + KG3 + Durst 分色滤镜) → 相纸三层感光，冲印店按灰卡定**印放光号**；正像：直接观看 | `engine.py` |
+| **S4 扫描 / 印放** | 默认：冲印店扫描（Frontier / Noritsu：扫描光源与通道、去片基、定光、数字相纸；颜色、黑位、影调、空间传递有实测值，`scanner.py` `scanning/`）。`--print`：放大机 (卤素灯 + KG3 + Durst 分色滤镜) → 相纸三层感光，冲印店按灰卡定**印放光号**；正像：直接观看 | `engine.py` |
 | **S5 相纸** | 相纸自己也走化学流程 (RA-4 / 黑白)，得到反射 (拷贝片为透射) 光谱 | `chemistry.py` |
 | **S6 观看** | 观看光源 (D50 / 放映氙灯) × CIE 1931 观察者 → XYZ → 显示器 | `spectral.py` |
 
@@ -31,7 +33,7 @@ datasheet 的特性曲线 = "原生工艺标准冲洗后的染料密度"，由�
 | 彩色负片 | C-41 | = 染料曲线 | 1.4×Dmax ⚠估计 | 1.4×Dmax ⚠估计 |
 | 电影负片 | ECN-2 | = 染料曲线, 有 remjet | 同上 | 同上 |
 | 彩色反转片 | E-6 | = Dmax − 染料曲线 (第一显影的负像银) | = Dmax | = Dmax |
-| 黑白 | D-76 | = 银密度曲线 | 1.4×Dmax | 无 |
+| 黑白 | D-76 | = 银密度曲线（10 种片用厂家数据表的曲线与光谱感光度；`bw_pan` / `bw_ortho` 由彩色数据推导） | 1.4×Dmax | 无 |
 | 相纸 / 拷贝片 | RA-4 / ECN-2 | = 染料曲线 | — | — |
 
 材料变体：`without_remjet()` (CineStill)、`aged(years)` (过期)、`bw_film(pan/ortho)`、`bw_paper(grade)`。
@@ -67,23 +69,34 @@ datasheet 的特性曲线 = "原生工艺标准冲洗后的染料密度"，由�
 | 印放光号 | 1 光号 = 0.025 logE；标准底片 = 25-25-25。冲印店按**实际拍摄条件下**的灰卡定光号，并在 `describe()` 中报告 |
 | 反转片 | 没有冲印店校正。只在标准 E-6、参考光源下做一次**材料校准**（抵消数据误差），之后的一切偏差（交叉冲洗、错误光源、推冲）都保留 |
 | 密度计 | Status M (负片) / Status A (正片、相纸)，⚠ 按公开峰值波长的窄带近似（ISO 5-3 原表为付费标准） |
-| 颗粒 | RMS 颗粒度 (48µm 孔径) 按 Selwyn 定律换算到像素，⚠ 按 ISO 估算；显影液决定颗粒倍数 |
+| 颗粒 | 银盐物理：卤化银晶体的尺寸分布 → 光子统计决定哪些显影 → 染料云（彩色）或银丝团（黑白）叠加 → 透过扫描光学。粗细用 `--grain-scale` 调（晶体线性尺寸）或换画幅。独立包 `silvergrain/` 可以单独给照片加颗粒，见 [silvergrain/README.md](silvergrain/README.md) |
 
 ## 5. 使用
 
 ```bash
 pip install -r requirements.txt
-sh samples/download.sh            # 下载测试 RAW
-python -m filmlab --list
-python -m filmlab 照片.NEF -p kodak_portra_400 -o out.jpg
-python -m filmlab 照片.NEF -p fujifilm_velvia_100 --process C-41        # 交叉冲洗
-python -m filmlab 照片.NEF -p kodak_portra_800 --push 2                  # 推两档 (自动按 EI 3200 曝光)
-python -m filmlab 照片.NEF -p kodak_vision3_250d --bleach 0              # 漂白旁路
-python -m filmlab 照片.NEF -p kodak_portra_400 --points 0 -2 1           # 手动改印放光号
-python -m filmlab 照片.NEF -p bw_pan_red --process BW-Rodinal
-python make_sheets.py 照片.NEF out/                                      # 所有配方对比
-python -m pytest tests -q                                                 # 系统验证 (89 项)
+python -m filmlab --list                                                  # 胶片、配方、工艺
+python -m filmlab 照片.jpg -p kodak_portra_400 -o out.jpg
+python -m filmlab 照片.NEF -p cinestill_800t                               # 夜景、灯光片、红色光晕
+python -m filmlab 照片.HEIC -p kodak_trix_400@rodinal+w25                  # Tri-X, Rodinal 显影, 25 号红滤镜
+python -m filmlab 照片.jpg -p fujifilm_velvia_100 --ev -0.3                # 单张少给 0.3 档
+python -m filmlab 照片.jpg -p kodak_portra_400 --over 1                    # 整卷多曝光一档, 冲印店印回正常亮度
+python -m filmlab 照片.NEF -p kodak_portra_800 --push 2                    # 推两档 (自动按 EI 3200 曝光)
+python -m filmlab 照片.NEF -p fujifilm_velvia_100 --process C-41           # 交叉冲洗
+python -m filmlab 照片.NEF -p kodak_vision3_250d --bleach 0                # 漂白旁路
+python -m filmlab 照片.jpg -p kodak_gold_200 --format half --grain-scale 1.5   # 半格画幅, 晶体放大 1.5 倍
+python -m filmlab 照片.NEF -p kodak_portra_400 --print --points 0 -2 1     # 放大机印相纸, 手动改光号
+python -m pytest tests -q
 ```
+
+```python
+from filmlab.develop import develop
+r = develop("照片.jpg", "kodak_portra_400", ev=0.3); r.save("out.jpg"); print(r.report())
+```
+
+- RAW 按胶片摄影师的中央重点测光曝光，场景光色保留；JPEG 等保留拍摄者的曝光，先反解相机的影调曲线。
+- 管线、曝光、光源的规则和依据写在 `filmlab/develop.py` 开头；测量见 [docs/tasks/T57_FILM_ENTRY.md](docs/tasks/T57_FILM_ENTRY.md)。
+- 直接使用 `Engine(Params(...))` 时，库的默认值仍是正式基线 `current`（10 月版）；研究代际用 `filmlab.generation.use(名字)` 切换，命令行用 `--generation`。
 
 每次渲染都会打印完整链条：
 
@@ -99,25 +112,29 @@ python -m pytest tests -q                                                 # 系�
 
 `filmlab.densitometry.report(Params(...))` 会像冲洗厂的控制条一样，打印一条虚拟灰阶楔的分析密度与密度计读数。
 
-## 6. 验证 (`tests/test_system.py`)
+## 6. 验证
 
-- 20 种胶片在原生工艺下的灰阶楔重现 datasheet 特性曲线（误差 < 0.02D）
-- 推冲动力学 vs Kodak 实测；E-6 推冲 = 一档
-- 极性由化学决定；黑白进 C-41 为空白；漂白旁路保留银
-- 中灰中性、影调单调、负片宽容度、反转片曝光补偿、光晕偏红、密度计读到染料多余吸收
+- **特性曲线**：20 种胶片在原生工艺下的灰阶楔重现 datasheet 曲线（误差 < 0.02D）；推冲动力学对 Kodak 实测；E-6 推冲 = 一档。
+- **CineStill 800T**：预先登记的检验（`tools/eval/CRITERIA.md`）在集合 C 上通过；光晕颜色与 EPFL 的 RAW + 真实扫描配对核对。
+- **颗粒**：真实 Noritsu 扫描（RPL）只作留出检验，不参与拟合。
+- **相机 JPEG 反解**：未参与统计的相机上，误差从 1.1–2.2 档降到 0.5–0.8 档。
+- 极性由化学决定；黑白进 C-41 为空白；漂白旁路保留银；中灰中性、影调单调。
 
 ## 7. 估计值与已知局限 (⚠)
 
 1. **负片的卤化银 / 成色剂储量** (1.4×Dmax)：只影响非原生工艺（如负片走 E-6）与推冲上限。负片走 E-6 的结果偏暗偏橙，可信度有限。
 2. **显影液活性比**：C-41 / ECN-2 / E-6 第一显影之间的比值是估计值，只影响交叉冲洗。
-3. **黑白胶片与相纸**：没有黑白 datasheet 数字化数据，由彩色数据推导。
-4. **Status M/A**、颗粒强度、光晕强度、过期参数：近似值。
-5. **光谱重建**：基光谱只覆盖 sRGB 色域；还没有使用相机光谱敏感度（ProRAW / Sony 输入层待做）。
-6. **扫描路线**（Frontier / Noritsu）尚未实现；目前负片只能印放。
-7. **实时引擎**：参考实现为逐像素光谱计算。与空间无关的部分可烘焙成 3D LUT，颗粒 / 光晕 / DIR 扩散用 GPU 实现。
+3. **黑白相纸**没有数字化数据；`bw_pan` / `bw_ortho` 由彩色数据推导（其他黑白片用厂家数据表）。
+4. **Status M/A**、过期参数：近似值。
+5. **光晕亮度**：RAW 里截断的灯有多亮是未知的，用的是对夜景有效的先验，不是独立测得的亮度（T43）。
+6. **颜色**：青蓝色比真实扫描饱和（T42）。冲印店的颜色只实测过一家（一卷 800T），用到其他彩色负片是外推。
+7. **颗粒强度**：800T 约为 EPFL 扫描的 1/2.7（T54）；Tri-X 在很亮的区域偏弱。
+8. **光谱重建**：没有使用相机光谱敏感度，相机的颜色差别没有修正。
+9. **速度**：参考实现为逐像素光谱计算，150 万像素约 25 秒（4 核），没有实时引擎。与空间无关的部分可烘焙成 3D LUT，颗粒 / 光晕 / DIR 扩散可用 GPU 实现。
 
 ## 数据与许可
 - 胶片 / 相纸光谱数据：[spektrafilm](https://github.com/andreavolpato/spektrafilm)（Andrea Volpato，datasheet 数字化），CC BY-SA 4.0。KG3、Durst 滤镜光谱同源。
 - 方法参考 spektrafilm（DIR 曲线反推、印放链路），按其要求本项目采用 GPLv3。
 - 冲洗时间：Kodak 公开工艺资料（C-41 3:15 @ 37.8°C，推冲每档 +30 秒；E-6 第一显影 6:00）。
-- colour-science；测试 RAW 来自 raw.pixls.us。
+- 黑白片：Kodak、Ilford、Fuji 数据表。相机 JPEG 曲线与测试 RAW：raw.pixls.us（CC0）。
+- colour-science。
