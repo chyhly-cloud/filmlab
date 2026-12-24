@@ -95,6 +95,8 @@ r = develop("照片.jpg", "kodak_portra_400", ev=0.3); r.save("out.jpg"); print(
 ```
 
 - RAW 按胶片摄影师的中央重点测光曝光，场景光色保留；JPEG 等保留拍摄者的曝光，先反解相机的影调曲线。
+- RAW 如果来自 [52 种有实测光谱敏感度的机型](filmlab/data/camera_sensitivity.json)，会按每种光源修正相机的颜色偏差；`--no-camera` 关闭（[T61](docs/tasks/T61_CAMERA_SPECTRAL.md)）。
+- 想边调边看，用浏览器里的预览页：先 `python3 tools/realtime/bake.py realtime/data`，再 `python3 -m http.server -d realtime 8000`（[T60](docs/tasks/T60_REALTIME.md)）。
 - 管线、曝光、光源的规则和依据写在 `filmlab/develop.py` 开头；测量见 [docs/tasks/T57_FILM_ENTRY.md](docs/tasks/T57_FILM_ENTRY.md)。
 - 直接使用 `Engine(Params(...))` 时，库的默认值仍是正式基线 `current`（10 月版）；研究代际用 `filmlab.generation.use(名字)` 切换，命令行用 `--generation`。
 
@@ -129,8 +131,8 @@ r = develop("照片.jpg", "kodak_portra_400", ev=0.3); r.save("out.jpg"); print(
 5. **光晕亮度**：RAW 里截断的灯有多亮是未知的，用的是对夜景有效的先验，不是独立测得的亮度（T43）。
 6. **颜色**：青蓝色比真实扫描饱和（T42）。冲印店的颜色只实测过一家（一卷 800T），用到其他彩色负片是外推。
 7. **颗粒强度**：800T 约为 EPFL 扫描的 1/2.7（T54）；Tri-X 在很亮的区域偏弱。
-8. **光谱重建**：没有使用相机光谱敏感度，相机的颜色差别没有修正。
-9. **速度**：参考实现为逐像素光谱计算，150 万像素约 25 秒（4 核），没有实时引擎。与空间无关的部分可烘焙成 3D LUT，颗粒 / 光晕 / DIR 扩散可用 GPU 实现。
+8. **相机颜色**：52 种机型的 RAW 有修正（T61），只经过仿真和七台相机的 RAW 检查，没有胶片配对验证；深红的蓝层偏多。其他机型和所有 JPEG 没有修正。
+9. **速度**：参考实现 150 万像素约 25 秒（4 核）。预览页（T60）是同一条管线的查找表版本，平均差 ΔE00 0.13–0.54，不支持 RAW、放大机印相和交叉冲洗。
 
 ## 数据与许可
 - 胶片 / 相纸光谱数据：[spektrafilm](https://github.com/andreavolpato/spektrafilm)（Andrea Volpato，datasheet 数字化），CC BY-SA 4.0。KG3、Durst 滤镜光谱同源。
