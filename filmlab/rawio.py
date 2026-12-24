@@ -457,6 +457,9 @@ LINE_PRIOR = ((1e2, 2e3), (0.5, 2.5))
 #   (大面积 1e3–1e4: −1.00 / −1.58 档; 细线 1e2–2e3: −4.32 / −3.91 档), 见 _stops_range。
 # 穹顶形状、颜色、截断判定、每块一次随机数抽取都与 prior 相同; 结果限制在 [0.05, MAX_STOPS]。
 STOPS_PRIOR = (6.0, 8.0)
+# T59 (docs/tasks/T59_SMALL_LAMP_HALO.md): 灯具块的光通量随尺寸的实测依赖 (档; MEASURED_FLUX "lamp" 三个尺寸档的中位减去最大档的中位)。
+# 只在 "stops" 下使用; None = 所有尺寸同一范围 (默认)。大灯的水平仍由 STOPS_PRIOR 定。
+STOPS_SIZE = None
 STOPS_LOG = None          # 诊断: 设为 list 时, 每块追加 {"area", "cls", "stops", "r_eq", "flux"} (所有模式; 不影响输出)
 
 
@@ -891,6 +894,12 @@ def reconstruct_highlights(rgb, clip_frac, rng, l_clip=None, source_stops=0.0, s
                 flux_s = _measured_flux(cls, r_um, u)
             stops = _measured_stops(flux_s, ((d / max(d.max(), 1.0)) ** MEASURED_DOME)[blob], fb)
             stops = max(stops, 0.05)
+        if STOPS_SIZE is not None and HIGHLIGHT_RECON == "stops" and lum_range == HIGHLIGHT_PRIOR[0][1]:
+            fb = np.clip(clip_frac[y0:y1, x0:x1][blob], 0.0, 1.0)
+            r_um = float(np.sqrt(fb.sum() / np.pi)) * 36000.0 / max(rgb.shape[:2])
+            dm = (lambda v: (v / max(v.max(), 1.0)) ** 0.7)(ndimage.distance_transform_edt(blob))[blob]
+            flux = np.log2(np.dot(fb, 2.0 ** (stops * dm)) / max(fb.sum(), 1e-12)) + STOPS_SIZE[int(np.searchsorted(MEASURED_SIZE_UM, r_um, side="right"))]
+            stops = max(_measured_stops(flux, dm, fb), 0.05)
         stops = _shift_stops(stops, source_stops)
         d = ndimage.distance_transform_edt(blob)
         dome = (d / max(d.max(), 1.0)) ** (MEASURED_DOME if HIGHLIGHT_RECON in ("measured", "measured_cond", "measured_cond2", "measured_cond2_corr") else 0.7)

@@ -281,6 +281,11 @@ for _g, _b in (("t51_base", "t46_base"), ("t51_bw", "t50_bw")):
 # 未指定 Params.scan_spatial 时用哪一家 (engine.SCAN_SPATIAL_LAB); 未列出的代际 None (按扫描仪型号)
 SCAN_SPATIAL = {"t51_base": "frontier_epfl", "t51_bw": "noritsu_rpl"}
 BW_PROFILES = {"t48_bw": "t48", "t49_bw": "t49", "t50_bw": "t50", "t51_bw": "t50"}        # materials.BW_PROFILE_SET; 未列出的代际 "t47"
+# T59 研究候选 (docs/tasks/T59_SMALL_LAMP_HALO.md): t46_base + 灯具亮度的实测尺寸依赖 (rawio.STOPS_SIZE; T37 的 HDRI 中位差)
+GENERATIONS["t59_base"] = GENERATIONS["t46_base"]
+for _d in (METERING, HIGHLIGHT_RECON, MASK_PLACEMENT, RECON_COLOUR, APERTURE_RANGE):
+    _d["t59_base"] = _d["t46_base"]
+STOPS_SIZE = {"t59_base": tuple(round(rawio.MEASURED_FLUX["lamp"][k][10] - rawio.MEASURED_FLUX["lamp"][2][10], 3) for k in range(3))}
 GENERATIONS["next_sensor"] = GENERATIONS["next"]
 # DIR 层间抑制量按代际覆盖 (materials.DIR_AMOUNT: 档案键 → Emulsion.dir_amount); 未列出的代际不覆盖 (彩色 1.0)
 DIR_AMOUNT = {}
@@ -295,6 +300,7 @@ def use(name: str):
     rawio.HIGHLIGHT_RECON = HIGHLIGHT_RECON.get(name, "prior")
     rawio.RECON_COLOUR = RECON_COLOUR.get(name, "ring")
     rawio.APERTURE_RANGE = APERTURE_RANGE.get(name)
+    rawio.STOPS_SIZE = STOPS_SIZE.get(name)
     rawio.METERING = METERING.get(name, "meter")
     film.MASK_PLACEMENT = MASK_PLACEMENT.get(name)
     engine.DEFAULT_CORRECTIONS = corr
