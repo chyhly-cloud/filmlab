@@ -29,8 +29,7 @@ def test_generation_is_t62_plus_one_flag():
     for d in (generation.METERING, generation.HIGHLIGHT_RECON, generation.MASK_PLACEMENT, generation.RECON_COLOUR,
               generation.APERTURE_RANGE, generation.STOPS_SIZE):
         assert d.get("t70_base") == d.get("t62_base")
-    for g, c in generation.GENERATIONS.items():
-        assert g == "t70_base" or "c41_layers" not in c[1]
+    assert {g for g, c in generation.GENERATIONS.items() if "c41_layers" in c[1]} == {"t70_base", "t71_base"}     # t71 建立在 t70 上
 
 
 def test_curve_is_gain_and_shift_of_native_curve():

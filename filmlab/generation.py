@@ -314,6 +314,11 @@ GENERATIONS["t70_base"] = (GENERATIONS["t62_base"][0], GENERATIONS["t62_base"][1
 for _d in (METERING, HIGHLIGHT_RECON, MASK_PLACEMENT, RECON_COLOUR, APERTURE_RANGE, SCAN_SPATIAL, BW_PROFILES, STOPS_SIZE):
     if "t62_base" in _d:
         _d["t70_base"] = _d["t62_base"]
+# T71 (docs/tasks/T71_SCAN_CHANNEL_CONTRAST.md): t71_base = t70_base + 冲印店扫描的各通道反差 (lab_channel), 只影响 C-41 里冲的 800T。
+GENERATIONS["t71_base"] = (GENERATIONS["t70_base"][0], GENERATIONS["t70_base"][1] + ("lab_channel",), GENERATIONS["t70_base"][2])
+for _d in (METERING, HIGHLIGHT_RECON, MASK_PLACEMENT, RECON_COLOUR, APERTURE_RANGE, SCAN_SPATIAL, BW_PROFILES, STOPS_SIZE):
+    if "t70_base" in _d:
+        _d["t71_base"] = _d["t70_base"]
 GENERATIONS["next_sensor"] = GENERATIONS["next"]
 # DIR 层间抑制量按代际覆盖 (materials.DIR_AMOUNT: 档案键 → Emulsion.dir_amount); 未列出的代际不覆盖 (彩色 1.0)
 DIR_AMOUNT = {}
