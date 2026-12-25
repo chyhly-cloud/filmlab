@@ -42,6 +42,10 @@ from .materials import Emulsion
 KIN_A = np.array([1.100, 0.651, 0.965])      # 密度倍增 (τ 的指数)
 KIN_SHIFT = np.array([0.807, 1.192, 1.044])  # 感光度提升 (logH / ln τ)
 KIN_PIVOT = 0.413      # 黑白显影反差变化的支点 (× 该层最大密度)
+# T70 (仅修正项 "c41_layers"): ECN-2 乳剂在 C-41 显影液 (标准时间) 里, 每层 S(x) = g·S_nom(x + s)。由 CineStill 官方的 800T / C-41
+# 特性曲线求得 (Status M, 3200 K, −5…+6 档, RMS 0.029 D; 按 τ = 1/0.85 与 Portra 800 的层响应推算为 0.073 D), 没有用任何扫描。
+# 另外的时间 / 温度 / 活性偏差仍按 KIN_A、KIN_SHIFT 变化。见 docs/tasks/T70_C41_LAYER_RESPONSE.md
+C41_ON_ECN2 = ((1.2494, 1.0861, 1.1041), (-0.0166, 0.1396, 0.1304))
 
 
 # 黑白显影液 (含 E-6 第一显影): 没有 DIR 成色剂, 延长显影让带潜影的弱颗粒也被显影 → 真实的感光度提升。
@@ -63,6 +67,11 @@ def kinetic_curve(curve: np.ndarray, tau: float, x: np.ndarray = None, kind: str
         return np.clip(dp + (shifted - dp) * tau ** KIN_BW_A, 0, None)
     shifted = np.stack([np.interp(x + KIN_SHIFT[c] * np.log(tau), x, curve[:, c]) for c in range(3)], 1)
     return shifted * tau ** KIN_A[None, :]
+
+
+def layer_response(curve: np.ndarray, x: np.ndarray, gain, shift) -> np.ndarray:
+    """T70: 实测的每层响应 (密度倍数 gain, 感光度平移 shift, log10 H)。"""
+    return np.stack([gain[c] * np.interp(x + shift[c], x, curve[:, c]) for c in range(3)], 1)
 
 
 # ----------------------------------------------------------- 显影液 --
@@ -266,10 +275,11 @@ def _intrinsic_curve(e: Emulsion, S: np.ndarray, A: np.ndarray):
     return np.stack([np.interp(x, x0[:, c], S[:, c]) for c in range(3)], 1)
 
 
-def develop_image(e: Emulsion, logH, tau, inhib_amount, blur_px, kind="color"):
-    """成像显影: 只有带潜影的颗粒被显影。包含动力学 (τ) 与 DIR / 边缘效应。"""
+def develop_image(e: Emulsion, logH, tau, inhib_amount, blur_px, kind="color", cross=None):
+    """成像显影: 只有带潜影的颗粒被显影。包含动力学 (τ) 与 DIR / 边缘效应。
+    cross: 这种乳剂在这种显影液里实测的每层响应 (T70); 此时 τ 只含时间 / 温度 / 公差, 不含显影液活性比。"""
     x = e.log_exposure
-    S = kinetic_curve(e.S_nom, tau, x, kind)
+    S = kinetic_curve(e.S_nom if cross is None else layer_response(e.S_nom, x, *cross), tau, x, kind)
     if inhib_amount <= 0:
         return _curves_at(logH, x, S)
     A = _dir_matrix(inhib_amount, e.design == "negative")
@@ -303,8 +313,9 @@ def run(e: Emulsion, process: Process, logH: np.ndarray, blur_px: float = 0.0,
                     * dev.activity / native_dev.activity * tau_factor
                 inhib = e.dir_amount if dev.kind == "color" or e.design != "negative" else 0.3 * e.dir_amount
                 inhib += dev.acutance
-                dS = np.minimum(develop_image(e, logH, tau, inhib, blur_px * (1 + 2 * dev.acutance), dev.kind),
-                                st.halide)
+                cross = (e.cross_develop or {}).get(step.developer)      # T70
+                dS = np.minimum(develop_image(e, logH, tau if cross is None else tau * native_dev.activity / dev.activity,
+                                              inhib, blur_px * (1 + 2 * dev.acutance), dev.kind, cross), st.halide)
                 st.latent_used = True
                 st.image_silver = dS
                 st.grain_factor = dev.grain

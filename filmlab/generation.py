@@ -309,6 +309,11 @@ GENERATIONS["t68_base"] = (GENERATIONS["t62_base"][0], GENERATIONS["t62_base"][1
 for _d in (METERING, HIGHLIGHT_RECON, MASK_PLACEMENT, RECON_COLOUR, APERTURE_RANGE, SCAN_SPATIAL, BW_PROFILES, STOPS_SIZE):
     if "t62_base" in _d:
         _d["t68_base"] = _d["t62_base"]
+# T70 (docs/tasks/T70_C41_LAYER_RESPONSE.md): t70_base = t62_base + 800T 在 C-41 里的每层显影响应用厂家实测曲线 (c41_layers)。
+GENERATIONS["t70_base"] = (GENERATIONS["t62_base"][0], GENERATIONS["t62_base"][1] + ("c41_layers",), GENERATIONS["t62_base"][2])
+for _d in (METERING, HIGHLIGHT_RECON, MASK_PLACEMENT, RECON_COLOUR, APERTURE_RANGE, SCAN_SPATIAL, BW_PROFILES, STOPS_SIZE):
+    if "t62_base" in _d:
+        _d["t70_base"] = _d["t62_base"]
 GENERATIONS["next_sensor"] = GENERATIONS["next"]
 # DIR 层间抑制量按代际覆盖 (materials.DIR_AMOUNT: 档案键 → Emulsion.dir_amount); 未列出的代际不覆盖 (彩色 1.0)
 DIR_AMOUNT = {}

@@ -43,6 +43,7 @@ class Emulsion:
     remjet: bool = False      # 电影负片的炭黑背涂
     speed_loss: np.ndarray = None   # (3,) 过期造成的感光度损失 (logH)
     fog_exposure: np.ndarray = None  # (3,) 过期造成的潜影灰雾 (等效曝光 logH)
+    cross_develop: dict = None  # T70: 在非原生显影液里实测的每层响应 {显影液: (gain, shift)}; None = 按 τ 推算
 
     def with_(self, **kw):
         return replace(self, **kw)

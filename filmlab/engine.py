@@ -119,6 +119,7 @@ class Params:
     #   "camera_glare"   拍摄端 (镜头 / 柔光镜) 的眩光扩散, 不属于胶片 (T20, 参数 CAMERA_GLARE; 可选)
     #   "halo_return"    返回光按实际斜光程 1/cosθ 被各层吸收 (T15, 无自由参数; 可选)
     #   "halo_forward"   光晕核的散射角分布指数 cos^m 改用 HALO_FORWARD (T26; 可选)
+    #   "c41_layers" ECN-2 乳剂 (800T) 在 C-41 里的每层显影响应用厂家实测曲线 (chemistry.C41_ON_ECN2; T70; 可选)
     #   "halo_known_source" 片基光晕的总能量由已知亮度的光源定标 (HALO_KNOWN_SOURCE), 多次往返保留率只计吸收 (T68; 配合 halo_forward; 可选)
     #   "halo_plate"     穿出片基背面的光被相机压片板反射回乳剂 (T15, 反射率 PLATE_REFLECTANCE; 可选)
     #   "halo_plate_lambert" (配合 halo_plate) 压片板按哑光朗伯漫反射处理, 反射率 PLATE_REFLECTANCE_LAMBERT (T36; 可选)
@@ -241,6 +242,8 @@ class Engine:
         if p.film_format is not None and p.film_format not in FILM_FORMATS:
             raise KeyError(f"未知画幅 {p.film_format!r}; 可选 {', '.join(FILM_FORMATS)}")
         self.e = e = _resolve(p.film)
+        if "c41_layers" in p.corrections and e.native_process == "ECN-2":     # T70
+            self.e = e = e.with_(cross_develop={"C-41 CD": chemistry.C41_ON_ECN2})
         self.proc = _process(e, p)
         st = e.stock
         ref = st.reference_illuminant
