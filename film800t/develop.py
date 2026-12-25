@@ -107,42 +107,46 @@ class Film:
         return np.stack([c.ag / R.M_AG * 1e3 * (self.fog + (1 - self.fog) * developable(c, self.absorbed[c.name] * H[c.name], self.sig_q)) for _, c in self.classes], -1)
 
 
-def solve_tri(a, b, c, d):
-    """三对角方程 (最后一维); a 下, b 主, c 上"""
-    n = b.shape[-1]; cp, dp = np.empty(np.broadcast_shapes(b.shape, d.shape)), np.empty(np.broadcast_shapes(b.shape, d.shape)); cp[..., 0] = c[..., 0] / b[..., 0]; dp[..., 0] = d[..., 0] / b[..., 0]
-    for i in range(1, n): m = b[..., i] - a[..., i] * cp[..., i - 1]; cp[..., i] = c[..., i] / m; dp[..., i] = (d[..., i] - a[..., i] * dp[..., i - 1]) / m
-    for i in range(n - 2, -1, -1): dp[..., i] -= cp[..., i] * dp[..., i + 1]
-    return dp
+_LIB = {}
 
 
-def develop(film, S, k: Kinetics, p: Process = ECN2, steps=45, lateral=None):
+def _lib(real):
+    """编译一次 develop.c (float 给整图, double 给反推配方)"""
+    if real not in _LIB:
+        import ctypes, hashlib, os, subprocess, tempfile
+        from pathlib import Path
+        src = Path(__file__).with_name("develop.c"); so = Path(tempfile.gettempdir()) / f"film800t_dev_{real}_{hashlib.sha1(src.read_bytes()).hexdigest()[:12]}.so"
+        if not so.exists(): tmp = f"{so}.{os.getpid()}"; subprocess.run(["gcc", "-O3", "-march=native", "-ffast-math", "-shared", "-fPIC", f"-DREAL={real}", "-o", tmp, str(src), "-lm"], check=True); os.replace(tmp, so)
+        _LIB[real] = ctypes.CDLL(str(so)).develop; _LIB[real].restype = None
+    return _LIB[real]
+
+
+def spread_kernel(var, px_um):
+    """每个显影步里抑制剂横向扩散的一维核 (单侧): 像素大时三点差分格式, 像素小时高斯"""
+    r = var / 2 / px_um ** 2
+    if r <= .2: return np.array([1 - 2 * r, r])
+    s = var ** .5 / px_um; x = np.arange(int(np.ceil(4 * s)) + 1); g = np.exp(-x ** 2 / (2 * s * s)); return g / (2 * g.sum() - g[0])
+
+
+def develop(film, S, k: Kinetics, p: Process = ECN2, steps=45, px_um=None):
     """S: (…, 晶体类) 可显影的银 mmol/m² → dict(dye (3 种染料 C M Y, …) mmol/m², silver 已显影的银 (…, 类), inhibitor (…, 层), coupler (对, …))。
-    lateral: 对抑制剂场做横向扩散的函数 (场, σ² µm²) → 场; 整图时用。"""
-    r = rates(k, p); dt = p.seconds / steps; h = film.h; nl = len(h); f = S.dtype; shape = S.shape[:-1]; one = np.ones(shape + (nl,), f); M = film.to_layer.astype(f)
-    A = np.zeros_like(S); I = np.zeros(shape + (nl,), f); dye = np.zeros((3,) + shape, f); C = [np.full(shape, c, f) for c in film.c0]; g = 1 / ((h[1:] + h[:-1]) / 2); up = np.r_[0, g].astype(f); dn = np.r_[g, 0].astype(f)
-    kd = (r.k_d * film.speed).astype(f); hs = p.sulfite * r.k_s; t = 0.0; hf = h.astype(f); arrive = np.cumsum(h) ** 2 / (2 * 200.0)
-    b = (1 + dt * r.d_i * (up + dn + np.r_[2 / h[0], np.zeros(nl - 1)]) / h).astype(f); ai, ci = (-dt * r.d_i * up / np.r_[1, h[:-1]]).astype(f), (-dt * r.d_i * dn / np.r_[h[1:], 1]).astype(f)
-    for _ in range(steps):
-        t += dt; wet = np.clip((t - dt / 2 - arrive) / dt + .5, 0, 1).astype(f)                             # 显影剂渗到该层的时间 L²/2D
-        g_i = (wet / (1 + I / hf / f.type(r.i50)))[..., film.of]; dA = (S - A) * (1 - np.exp(-kd * dt * g_i)); A += dA; src = (dA @ M) / f.type(2 * dt)
-        K = one * f.type(hs)
-        for (i, q), c in zip(film.pairs, C): K[..., i] += f.type((r.k_ils if q == "S" else r.k_c) / h[i]) * c                                   # 1/s
-        Q = solve_tri(-f.type(r.d_q) * up * one, f.type(r.d_q) * (up + dn) + K * hf, -f.type(r.d_q) * dn * one, src)                             # 源 mmol/m²/s ÷ (µm/s) = mol/L
-        for j, (i, q) in enumerate(film.pairs):
-            use = C[j] * (1 - np.exp(-f.type((r.k_ils if q == "S" else r.k_c) * dt) * Q[..., i])); C[j] = C[j] - use
-            if q != "S": m = "CMY".index(q[0]); dye[m] += f.type(film.gain[m]) * use         # 1 个 QDI (= 2 个银) → 1 个染料 (2 当量成色剂)
-            if q.endswith("+I"): I[..., i] += use
-        I = solve_tri(ai * one, b * one, ci * one, I)
-        if lateral is not None: I = lateral(I, 2 * dt * r.d_i)
-    return dict(dye=dye, silver=A, inhibitor=I, coupler=np.stack(C))
+    px_um: 给出时 S 是一幅图 (h, w, 类), 抑制剂在画面方向也扩散。"""
+    import ctypes as ct
+    r = rates(k, p); f = S.dtype.type if S.dtype in (np.float32, np.float64) else np.float64; real = "float" if f is np.float32 else "double"; cr = ct.c_float if f is np.float32 else ct.c_double; shape = S.shape[:-1]; n = int(np.prod(shape)); hh, ww = shape if px_um else (1, n)
+    h = film.h; nl, nc, npr = len(h), len(film.classes), len(film.pairs); g = 1 / ((h[1:] + h[:-1]) / 2); dt = p.seconds / steps; A, I, C, dye = (np.empty((m, n), f) for m in (nc, nl, npr, 3)); Sc = np.ascontiguousarray(np.moveaxis(S, -1, 0).reshape(nc, n), f); ptr = lambda a: a.ctypes.data_as(ct.c_void_p)
+    keep = [Sc] + [np.ascontiguousarray(a, t) for a, t in ((film.of, np.int32), (r.k_d * film.speed, f), ([q[0] for q in film.pairs], np.int32), ([-1 if q[1] == "S" else "CMY".index(q[1][0]) for q in film.pairs], np.int32), ([r.k_ils if q[1] == "S" else r.k_c for q in film.pairs], f),
+                                                          ([q[1].endswith("+I") for q in film.pairs], np.int32), (film.c0, f), (h, f), (np.r_[0, g], f), (np.r_[g, 0], f), (film.gain, f), (np.cumsum(h) ** 2 / (2 * 200.0), f), (spread_kernel(2 * dt * r.d_i, px_um) if px_um else [1.0], f))]          # 显影剂渗到该层的时间 L²/2D
+    s, of, kd, pl, pk, pkc, pi, c0, H, up, dn, gain, arrive, ker = keep
+    _lib(real)(hh, ww, nl, nc, npr, steps, ptr(s), ptr(of), ptr(kd), ptr(pl), ptr(pk), ptr(pkc), ptr(pi), ptr(c0), ptr(H), ptr(up), ptr(dn), cr(p.sulfite * r.k_s), cr(r.d_q), cr(r.d_i), cr(r.i50), ptr(gain), ptr(arrive), cr(dt), len(ker) - 1, ptr(ker), ptr(A), ptr(I), ptr(C), ptr(dye))
+    return dict(dye=dye.reshape((3,) + shape), silver=np.moveaxis(A.reshape((nc,) + shape), 0, -1), inhibitor=np.moveaxis(I.reshape((nl,) + shape), 0, -1), coupler=C.reshape((npr,) + shape))
+
+
+RATE_RATIO = {"CD-3": 1.0, "CD-4": 1.0}             # 还原速率相对 CD-3 (已含各自标准药液的浓度、pH、温度)。CD-4 的数由 CineStill 官方 C-41 曲线定 (tools/eval/t73/c41.py), 没有查到独立数据
 
 
 def rates(k: Kinetics, p: Process):
-    """药液条件 → 实际速率 (相对 ECN-2 标准)"""
-    return k if p.name == "ECN-2" else replace(k, **PROCESS_FACTORS[p.name](k, p))
-
-
-PROCESS_FACTORS = {}
+    """药液条件 → 实际速率。时间与亚硫酸盐浓度直接来自配方; 显影剂的活性只有一个比值"""
+    return replace(k, k_d=k.k_d * RATE_RATIO[p.agent])
 
 
 def density(out):

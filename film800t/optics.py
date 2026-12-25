@@ -116,7 +116,15 @@ def filter_alpha(layer, lam, stack=None, masks=True):
     return a
 
 
-def trace(lam_nm, photons=1_000_000, seed=1, *, stack=R.STACK, base_um=R.BASE_UM, shrink=R.SHRINK, plate_rho=0.0, shapes=None, dye_scale=1.0, cos0=1.0, sig=R.SIG_D, scat=1.0, n_top=1.0, n_bot=1.0, n_base=R.N_BASE, absorb=None, masks=True, layering=None, base_density=0.0):
+ABSORBER = {"R": (655., 110.), "G": (545., 90.), "B": (440., 90.)}                 # 可溶性吸收染料 (清晰度染料) 的峰位与半高宽 nm [A]: 均匀分布在各层, 冲洗时溶掉
+
+
+def absorber_alpha(density, lam, stack):
+    """density: dict R / G / B → 峰值密度 (垂直穿过整个乳剂)。→ 1/µm (自然对数), 各层相同"""
+    return sum(d * np.exp(-4 * np.log(2) * ((lam * 1000 - ABSORBER[q][0]) / ABSORBER[q][1]) ** 2) for q, d in density.items()) * np.log(10) / sum(l.um for l in stack)
+
+
+def trace(lam_nm, photons=1_000_000, seed=1, *, stack=R.STACK, base_um=R.BASE_UM, shrink=R.SHRINK, plate_rho=0.0, shapes=None, dye_scale=1.0, cos0=1.0, sig=R.SIG_D, scat=1.0, n_top=1.0, n_bot=1.0, n_base=R.N_BASE, absorb=None, masks=True, layering=None, base_density=0.0, absorber=None):
     """一个波长 → dict(names, record, hist (类型, 直接 / 返回, 半径), escape, angle)。hist 归一为 "每个进入乳剂的光子"。
     absorb: 各层另加的溶解染料吸收 (1/µm, 自然对数), 长度 = 层数; n_top / n_bot: 片外介质"""
     lam = lam_nm / 1000; ng = R.n_gel(lam); rho = R.dye_per_nm2()[0]; P, S, names, rec = [], [], [], []
@@ -127,7 +135,7 @@ def trace(lam_nm, photons=1_000_000, seed=1, *, stack=R.STACK, base_um=R.BASE_UM
                 nc = crystal_index(c, lam, 2 * rho * x * R.DYE_ORIENT); cdf, qs = plate_dir(c.D, c.t, nc, ng, lam, sig); P.append((il, R.number_density(c) * np.exp(R.SIG_D ** 2 - sig ** 2), c.D, sig, c.t, cdf.ravel(), qs * scat, absorptance(c.t, nc, ng, lam), c))
             else:
                 k = (6 / c.D * rho * x + R.alpha_intrinsic(lam, c.iodide)) * lam / (4 * np.pi); qs, qa, mu = sphere(c.D, complex(R.n_agbr(lam), k), ng, lam); a = R.number_density(c) * np.pi / 4 * c.D ** 2 / l.um; S.append((il, qs * a, qa * a, mu, c))
-    h = np.array([l.um for l in stack] + [base_um]); n = np.array([ng] * len(stack) + [n_base]); al = np.array([filter_alpha(l, lam, stack, masks) for l in stack] + [base_density * np.log(10) / base_um]) + (0.0 if absorb is None else np.r_[absorb, 0.0]); f = lambda j: np.array([p[j] for p in P], float); cat = lambda v: np.concatenate(v) if v else np.zeros(1); nb = len(EDGES) - 1; H = np.zeros((len(P) + len(S), 2, nb + 1)); esc, ang = np.zeros(4), np.zeros(90)
+    h = np.array([l.um for l in stack] + [base_um]); n = np.array([ng] * len(stack) + [n_base]); al = np.array([filter_alpha(l, lam, stack, masks) for l in stack] + [base_density * np.log(10) / base_um]) + (0.0 if absorb is None else np.r_[absorb, 0.0]) + (np.r_[np.full(len(stack), absorber_alpha(absorber, lam, stack)), 0.0] if absorber else 0.0); f = lambda j: np.array([p[j] for p in P], float); cat = lambda v: np.concatenate(v) if v else np.zeros(1); nb = len(EDGES) - 1; H = np.zeros((len(P) + len(S), 2, nb + 1)); esc, ang = np.zeros(4), np.zeros(90)
     lib().trace(len(h), h, n, al, len(P), np.array([p[0] for p in P], np.int32), *[f(j) for j in range(1, 5)], cat([p[5] for p in P]), cat([p[6] for p in P]), cat([p[7] for p in P]), len(S), np.array([s[0] for s in S], np.int32), np.array([s[1] for s in S]), np.array([s[2] for s in S]), cat([s[3] for s in S]), NQ, lam, shrink, plate_rho, cos0, n_top, n_bot, photons, seed, nb, EDGES, H, esc, ang)
     cs = [p[-1] for p in P] + [s[-1] for s in S]; return dict(lam=lam_nm, names=[c.name for c in cs], record=[c.record for c in cs], hist=H / photons, escape=esc / photons, angle=ang / photons)
 
