@@ -16,6 +16,7 @@
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
+import re
 import numpy as np
 from scipy.optimize import least_squares
 
@@ -253,6 +254,7 @@ class Engine:
         self._ill_scene = lights.light_rgb(spectral.illuminant(scene_ill)) \
             if p.scene_illuminant not in ("raw", None) else np.ones(3)
         self._scene_spec = spectral.illuminant(scene_ill or ref)
+        self._scene_daylight = re.fullmatch(r"D\d+", str(scene_ill or ref)) is not None     # RAW 的颜色矩阵就在日光下标定, 日光类不再修正 (T63)
         self.M = film.exposure_response(st, scene_ill or ref, p.lens_filter)
         self.halo = self._halation_response(st, scene_ill or ref, p.lens_filter, self.v, self._back_reflect) \
             if e.halation > 0 and p.exposure_hook is None else None
@@ -552,7 +554,7 @@ class Engine:
             else:
                 H, halo_src = self._expose_mixed(rgb_lin * 2.0 ** p.exposure_ev)
         else:
-            if p.camera is not None:                     # T61: 相机 → 标准观察者 (该光源下); 灰卡标定 (M_ref, _ill_scene) 本来就是标准观察者
+            if p.camera is not None and not self._scene_daylight:    # T61 / T63: 相机 → 标准观察者 (该光源下); 灰卡标定本来就是标准观察者
                 rgb_lin = p.camera.observe(rgb_lin, self._scene_spec)
             H = self._expose_lin(rgb_lin, self.M)
             halo_src = self._halo_source(self.halo, rgb_lin) if self.halo is not None else None
@@ -629,7 +631,7 @@ class Engine:
                 method += "_xyz"                                                  # T16 诊断: 三层都在 XYZ 里
             elif method != "spectral" and "blue_xyz" in p.corrections:
                 method += "_bxyz"                                                 # T16: 蓝层在 XYZ 里非负映射
-            x = rgb if p.camera is None else p.camera.observe(rgb, spec)              # T61
+            x = rgb if p.camera is None or c.key == "daylight" else p.camera.observe(rgb, spec)      # T61 / T63
             H += wk[..., None] * film.expose(x, film.exposure_response(e.stock, spec, p.lens_filter, method))
             if src is not None:
                 src += wk[..., None] * self._halation_response(e.stock, spec, p.lens_filter, self.v,

@@ -1,5 +1,5 @@
 """T63: 从 LibRaw 源码 src/tables/colordata.cpp 取 52 台实测相机的 D65 颜色矩阵 (数值来自 Adobe DNG Converter)。
-用法: python3 matrices.py colordata.cpp > matrices.json"""
+用法: python3 matrices.py colordata.cpp > filmlab/data/camera_matrices.json"""
 import json, re, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))

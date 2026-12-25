@@ -27,7 +27,7 @@ def _parser():
     g.add_argument("--exposure", choices=["meter", "photo"],
                    help="meter = 中央重点测光 (RAW 默认); photo = 照片自己的曝光 (JPEG 等默认)")
     g.add_argument("--illuminant", help="拍摄现场光源, 例: D55 / D65 / T / BB4000 (默认自动)")
-    g.add_argument("--no-camera", action="store_true", help="RAW: 不用该机型的实测光谱敏感度 (默认有数据就用)")
+    g.add_argument("--no-camera", action="store_true", help="RAW: 不做相机光谱修正 (默认在人造光下做: 实测敏感度, 没有就由 RAW 的颜色矩阵推算)")
     g.add_argument("--format", default="35mm", help="画幅: " + " / ".join(FILM_FORMATS) + ", 或底片长边 mm")
     g = ap.add_argument_group("冲洗与印放")
     g.add_argument("--process", help="冲洗工艺: " + " / ".join(PROCESSES))

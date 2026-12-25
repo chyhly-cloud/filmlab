@@ -2,7 +2,7 @@
 保存: inp (测光后线性 RGB), logH (三层总曝光, 含散射 / 光晕), halo_frac (光晕增量 / 总曝光), dye (三层染料量),
 Dn (S4b 归一化底片密度), out (成片线性 sRGB), real (真实扫描线性 sRGB, NaN = 画外), core (传感器饱和灯芯), 定光参数。
 渲染流程与 t31_epfl_render.py / accept_t02.scene_job 相同 (timing=frame, roll=None, grain=0)。
-用法: FILMLAB_DATA=… GENERATION=t31_base [EV=档 TAG=后缀] python3 t32_epfl_trace.py 输出目录 场景…
+用法: FILMLAB_DATA=… GENERATION=t31_base [EV=档 CAMERA=1 TAG=后缀] python3 t32_epfl_trace.py 输出目录 场景…
 R1-17-18 (灰阶楔) 用 tools/eval/epfl_wedge_geometry.json 的手工几何 (只有几何, 无亮度拟合)。"""
 import json, os, sys, zlib, warnings
 from pathlib import Path
@@ -46,7 +46,9 @@ def job(args):
     seed = zlib.crc32(sid.encode()) % 1000
     m, _ = film_metering(rgb, rng=np.random.default_rng(seed), bias_ev=bias)
     m = m * 2.0 ** float(os.environ.get("EV", "0"))     # 诊断用的整体曝光偏移 (档; 图卡帧的胶片曝光未知), 默认 0
-    eng = Engine(Params(**{**recipe("cinestill_800t"), "timing": "frame", "roll": None, "frame": seed % 36, "grain": 0}))
+    from filmlab import camera
+    cam = camera.for_raw(rawp) if os.environ.get("CAMERA") else None          # CAMERA=1: T61 / T63 相机修正
+    eng = Engine(Params(**{**recipe("cinestill_800t"), "camera": cam, "timing": "frame", "roll": None, "frame": seed % 36, "grain": 0}))
     tr = {}
     neg = eng.develop_negative(m, trace=tr)
     sc = {}

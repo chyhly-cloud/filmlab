@@ -7,7 +7,7 @@ from filmlab import camera
 
 if __name__ == "__main__":
     _, R = load(sys.argv[1]); generation.use("t62_base"); D65 = spectral.illuminant("D65"); T = lights.training_reflectances()
-    mats = {k: camera.raw_to_cam(np.array(v["xyz_to_cam"], float).reshape(3, 3)) for k, v in json.loads(Path(__file__).with_name("matrices.json").read_text()).items()}
+    mats = {k: camera.raw_to_cam(np.array(v["xyz_to_cam"], float).reshape(3, 3)) for k, v in json.loads(camera._MATRICES.read_text()).items()}
     S0 = {k: v / (D65 @ v) for k, v in camera._table().items()}; names = [k for k in mats]; print(len(names), "台")
     est, avg, err = {}, {}, {}
     for c in names:

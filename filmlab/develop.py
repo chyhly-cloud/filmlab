@@ -65,7 +65,7 @@ class Developed:
                  "照明: " + (f"画面中位亮度约 {L:.3g} cd/m²" if L else "没有曝光 EXIF, 绝对亮度未知")
                  + (" → 整幅日光" if i["daylight"] else "")]
         if i["raw"]:
-            lines.append("相机: " + (f"{i['camera']}, 实测光谱敏感度 (T61)" if i["camera"] else "没有该机型的实测敏感度, 按标准观察者处理"))
+            lines.append("相机: " + ((f"{i['camera']}, 由 RAW 的颜色矩阵推算敏感度 (T63)" if "推算" in i["camera"] else f"{i['camera']}, 实测光谱敏感度 (T61)") + "; 只修正人造光" if i["camera"] else "没有可用的敏感度, 按标准观察者处理"))
         return "\n".join(lines + [self.engine.describe()])
 
 
@@ -197,7 +197,7 @@ def develop(path, film="kodak_portra_400", *, size=3000, ev=0.0, over=0.0, push=
                 RAW 则按 ISO 12232, 中灰在饱和点的 10/78)
     illuminant  现场光源 ("D55" / "T" / "BB4000" …; None = 按模块说明的规则)
     camera_curve  JPEG 等: 反解相机的影调曲线 (默认); 输入本来就是场景线性或没有曲线的渲染时设 False
-    camera      RAW: "auto" = 有该机型的实测光谱敏感度就用 (T61, filmlab.camera); None = 不用; 或 camera.Camera
+    camera      RAW: "auto" = 人造光下用该机型的实测光谱敏感度 (T61), 没有就由 RAW 的颜色矩阵推算 (T63); None = 不用; 或 camera.Camera
     format      画幅 (silvergrain.formats.FILM_FORMATS 的键); grain / grain_scale: 颗粒量 / 晶体线性尺寸倍数
     chain       指定代际 (generation.GENERATIONS; 默认自动); 其余关键字直接给 engine.Params"""
     from silvergrain.photo import RAW_EXT

@@ -16,7 +16,7 @@ def _cam(name):
     """to_cam 用该相机在 D65 下的保白最小二乘矩阵的逆 (与 libraw 的 Adobe 矩阵同类)。"""
     S = camera._table()[name]; D = spectral.illuminant("D65"); T = lights.training_reflectances(800, 5)
     x = np.vstack([T * D @ S / (D @ S), 1e4 * np.ones((1, 3))]); y = np.vstack([lights.camera_rgb(T * D), 1e4 * np.ones((1, 3))])
-    return camera.Camera(name, np.linalg.inv(np.linalg.lstsq(x, y, rcond=None)[0]).T), S, D
+    return camera.Camera(name, np.linalg.inv(np.linalg.lstsq(x, y, rcond=None)[0]).T, S), S, D
 
 
 def test_find_by_exif_name():
