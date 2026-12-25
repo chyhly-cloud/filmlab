@@ -246,8 +246,8 @@ class Engine:
         # 参考光源下的测光 / 灰卡: M_ref 接收"反射率" RGB —— 在日光白平衡的输入里,
         # 该光源照亮的中性灰卡本身带着光源的颜色 (钨丝灯下是橙色的), 先乘上它再计算曝光
         from . import lights
-        _method = self._map_method = "measured" if "measured_spectra" in p.corrections else "spectral"       # T64
-        _m_ref = film.exposure_response(st, ref, p.lens_filter, _method)
+        _ref_method = self._map_method(ref)
+        _m_ref = film.exposure_response(st, ref, p.lens_filter, _ref_method)
         _ill_ref = self._ill_ref = lights.light_rgb(spectral.illuminant(ref))
         self.M_ref = lambda rgb: _m_ref(np.asarray(rgb) * _ill_ref)
         scene_ill = lights.WB_REFERENCE if p.scene_illuminant == "raw" else p.scene_illuminant
@@ -255,7 +255,8 @@ class Engine:
         self._ill_scene = lights.light_rgb(spectral.illuminant(scene_ill)) \
             if p.scene_illuminant not in ("raw", None) else np.ones(3)
         self._scene_spec = spectral.illuminant(scene_ill or ref)
-        self._scene_daylight = re.fullmatch(r"D\d+", str(scene_ill or ref)) is not None     # RAW 的颜色矩阵就在日光下标定, 日光类不再修正 (T63)
+        _method = self._map_method(scene_ill or ref)
+        self._scene_daylight = _is_daylight(scene_ill or ref)     # RAW 的颜色矩阵就在日光下标定, 日光类不再修正 (T63)
         self.M = film.exposure_response(st, scene_ill or ref, p.lens_filter, _method)
         self.halo = self._halation_response(st, scene_ill or ref, p.lens_filter, self.v, self._back_reflect, _method) \
             if e.halation > 0 and p.exposure_hook is None else None
@@ -264,14 +265,14 @@ class Engine:
         if p.filter_factor is not None:
             # T49 摄影师的做法: 测光读数不含滤镜 (外置测光表, 或取下滤镜读数), 拍摄时按公布的滤镜系数 F 增加曝光
             # (开大光圈 / 放慢快门 log2 F 档)。与透过滤镜测光的差别 = 公布系数与该片实际系数之比。
-            _m_open = film.exposure_response(st, ref, None, _method)
+            _m_open = film.exposure_response(st, ref, None, _ref_method)
             g0 = self._expose_lin(np.full((1, 1, 3), GRAY), lambda rgb: _m_open(np.asarray(rgb) * _ill_ref),
                                   compensation=False)[0, 0]
             self.log_k = _speed_point(e) - np.log10(g0[1]) + np.log10(float(p.filter_factor))
         self.layer_cal = np.zeros(3)
         if e.design == "reversal" and isinstance(p.film, str):
             # 有 S0 扩展 (如红外层映射) 时, 它和滤镜一起构成一种独立的乳剂, 需要整体校准
-            self.layer_cal = _calibrate_reversal(self) if p.exposure_hook is not None else _material_calibration(e.key, _method)
+            self.layer_cal = _calibrate_reversal(self) if p.exposure_hook is not None else _material_calibration(e.key, _ref_method)
         self.px_um = 10.0
         # 正像还是负像由化学结果决定, 不由胶片类型决定
         self.polarity = self._polarity()
@@ -317,6 +318,11 @@ class Engine:
                 self._lab_gray, self._lab_base = g, self.scanner.timing
 
     # ---- S0/S1 ----
+    def _map_method(self, illuminant):
+        """单一光源路径 (灰卡、scene_lights=None) 的 RGB → 曝光映射: T64 用实测反射光谱训练的映射, 否则重建光谱。"""
+        flag = "measured_daylight" if _is_daylight(illuminant) else "measured_artificial"
+        return "measured" if flag in self.p.corrections and self.p.lens_filter is None else "spectral"      # 装滤镜时没有收益 (红滤镜略差), 不换
+
     def _expose_lin(self, rgb, M, compensation=True):
         g = 2.0 ** self.p.exposure_ev if compensation else 1.0
         if "light_exposure" in self.p.corrections:       # T62: 多给的光只乘层曝光, 反射率 (光谱重建的亮度) 不变
@@ -438,7 +444,7 @@ class Engine:
         if not hasattr(self, "_halo_ref_cache"):
             st = self.e.stock
             self._halo_ref_cache = self._halation_response(st, st.reference_illuminant, self.p.lens_filter, self.v,
-                                                           self._back_reflect, self._map_method)
+                                                           self._back_reflect, self._map_method(st.reference_illuminant))
         return self._halo_ref_cache
 
     def _halo_oblique_densities(self):
@@ -556,7 +562,7 @@ class Engine:
                 H, halo_src = self._expose_mixed(rgb_lin * 2.0 ** p.exposure_ev)
         else:
             if p.camera is not None and not self._scene_daylight:    # T61 / T63: 相机 → 标准观察者 (该光源下); 灰卡标定本来就是标准观察者
-                rgb_lin = p.camera.observe(rgb_lin, self._scene_spec)
+                rgb_lin = p.camera.observe(rgb_lin, self._scene_spec, "measured_artificial" in p.corrections)
             H = self._expose_lin(rgb_lin, self.M)
             halo_src = self._halo_source(self.halo, rgb_lin) if self.halo is not None else None
         if p.scene_ev:                                   # T62: 单张多给的光 (冲印店的定光基准不含它)
@@ -632,9 +638,11 @@ class Engine:
                 method += "_xyz"                                                  # T16 诊断: 三层都在 XYZ 里
             elif method != "spectral" and "blue_xyz" in p.corrections:
                 method += "_bxyz"                                                 # T16: 蓝层在 XYZ 里非负映射
-            if "measured_spectra" in p.corrections:                                   # T64
+            if ("measured_daylight" if c.key == "daylight" else "measured_artificial") in p.corrections \
+                    and p.lens_filter is None:                                        # T64
                 method = "measured"
-            x = rgb if p.camera is None or c.key == "daylight" else p.camera.observe(rgb, spec)      # T61 / T63
+            x = rgb if p.camera is None or c.key == "daylight" else \
+                p.camera.observe(rgb, spec, "measured_artificial" in p.corrections)      # T61 / T63
             H += wk[..., None] * film.expose(x, film.exposure_response(e.stock, spec, p.lens_filter, method))
             if src is not None:
                 src += wk[..., None] * self._halation_response(e.stock, spec, p.lens_filter, self.v,
@@ -836,6 +844,10 @@ class Engine:
         else:
             lines.append("观看: 透射 (灯箱 / 放映)")
         return "\n".join(lines)
+
+
+def _is_daylight(illuminant):
+    return re.fullmatch(r"D\d+", str(illuminant)) is not None
 
 
 @lru_cache(maxsize=None)

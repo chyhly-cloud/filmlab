@@ -10,4 +10,5 @@ sc = lambda r: np.clip(r / (100.0 if np.nanmax(r) > 5 else 1.0), 1e-4, 1.2)
 from colour import SpectralShape
 from colour.quality.cfi2017 import load_TCS_CIE2017
 c = load_TCS_CIE2017(SpectralShape(380, 780, 5)).values.T
-np.savez(out, train=np.concatenate([sc(m), sc(f)]), it8=sc(a), ces=sc(c)); print({k: (v.shape, round(float(v.min()), 4), round(float(v.max()), 3)) for k, v in np.load(out).items()})
+p = np.concatenate([on(np.arange(400, 701, 10), sio.loadmat(f"{d}/paper/{k}.mat")[k].T) for k in ("newsprintsce", "papersce", "cardboardsce")])      # 第二轮盲测 (3269922, 不含镜面反射)
+np.savez(out, paper=sc(p), train=np.concatenate([sc(m), sc(f)]), it8=sc(a), ces=sc(c)); print({k: (v.shape, round(float(v.min()), 4), round(float(v.max()), 3)) for k, v in np.load(out).items()})

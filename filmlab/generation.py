@@ -296,9 +296,11 @@ for _g, _b in (("t62_base", "t59_base"), ("t62_bw", "t59_bw")):
     for _d in (METERING, HIGHLIGHT_RECON, MASK_PLACEMENT, RECON_COLOUR, APERTURE_RANGE, SCAN_SPATIAL, BW_PROFILES, STOPS_SIZE):
         if _b in _d:
             _d[_g] = _d[_b]
-# T64 (docs/tasks/T64_MEASURED_SPECTRA.md): RGB → 三层曝光与光晕源的映射用实测反射光谱训练 (lights.measured_response)。t64_* = t62_* + measured_spectra。
-for _g, _b in (("t64_base", "t62_base"), ("t64_bw", "t62_bw")):
-    GENERATIONS[_g] = (GENERATIONS[_b][0], GENERATIONS[_b][1] + ("measured_spectra",), GENERATIONS[_b][2])
+# T64 (docs/tasks/T64_MEASURED_SPECTRA.md): RGB → 三层曝光与光晕源的映射用实测反射光谱训练 (lights.measured_response)。日光与人造光分开判定:
+#   t64_base / t64_bw = t62_* + measured_daylight; t64_full = 再加 measured_artificial (第二轮未通过, 只供研究)。
+for _g, _b, _c in (("t64_base", "t62_base", ("measured_daylight",)), ("t64_bw", "t62_bw", ("measured_daylight",)),
+                   ("t64_full", "t62_base", ("measured_daylight", "measured_artificial"))):
+    GENERATIONS[_g] = (GENERATIONS[_b][0], GENERATIONS[_b][1] + _c, GENERATIONS[_b][2])
     for _d in (METERING, HIGHLIGHT_RECON, MASK_PLACEMENT, RECON_COLOUR, APERTURE_RANGE, SCAN_SPATIAL, BW_PROFILES, STOPS_SIZE):
         if _b in _d:
             _d[_g] = _d[_b]

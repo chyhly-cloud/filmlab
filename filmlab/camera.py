@@ -64,12 +64,12 @@ class Camera:
     sensitivity: np.ndarray             # (81, 3), 任意每通道标度 (拟合时按 D65 白平衡)
     _fits: dict = field(default_factory=dict, repr=False)
 
-    def fit(self, light_spec):
-        """该光源下 根多项式 (6 项) → 线性 sRGB 的系数 (6, 3)。"""
+    def fit(self, light_spec, measured=False):
+        """该光源下 根多项式 (6 项) → 线性 sRGB 的系数 (6, 3)。measured: 用实测反射光谱训练 (T64), 否则合成光谱。"""
         L = np.asarray(light_spec, float)
-        key = L.tobytes()
+        key = L.tobytes(), bool(measured)
         if key not in self._fits:
-            S, T = self.sensitivity, lights.training_reflectances()
+            S, T = self.sensitivity, (lights.measured_reflectances if measured else lights.training_reflectances)()
             wb = spectral.illuminant("D65") @ S
             k = 1.0 / (lights.camera_rgb(L) @ np.array([0.2126, 0.7152, 0.0722]))
             X, Y = _root(T * L * k @ S / wb), lights.camera_rgb(T * L) * k
@@ -80,9 +80,9 @@ class Camera:
             self._fits[key] = np.linalg.solve(K, np.vstack([X.T @ Y, wy[None]]))[:n]
         return self._fits[key]
 
-    def observe(self, rgb, light_spec):
+    def observe(self, rgb, light_spec, measured=False):
         """libraw 给出的线性 sRGB → 理想观察者在该光源下会看到的线性 sRGB。"""
-        return _root(np.asarray(rgb, float) @ self.to_cam.T) @ self.fit(light_spec)
+        return _root(np.asarray(rgb, float) @ self.to_cam.T) @ self.fit(light_spec, measured)
 
     def through(self, response, light_spec):
         """响应函数 (线性 sRGB → 三层曝光) 前接相机修正。"""

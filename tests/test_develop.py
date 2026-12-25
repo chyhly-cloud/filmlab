@@ -75,9 +75,9 @@ def test_command_line(tmp_path, capsys):
     from filmlab.__main__ import main
     out = tmp_path / "o.png"
     main([str(_jpeg(tmp_path)), "-p", "kodak_gold_200", "-o", str(out), "--format", "half", "--grain-scale", "1.5", "--bits", "16"])
-    assert out.exists() and "管线: t62_base" in capsys.readouterr().out
+    assert out.exists() and "管线: t64_base" in capsys.readouterr().out
     main([str(_jpeg(tmp_path)), "-p", "kodak_trix_400@rodinal+w25", "-o", str(out)])       # 显影液变体只在黑白代际里能解析
-    assert "管线: t62_bw" in capsys.readouterr().out
+    assert "管线: t64_bw" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         main([str(_jpeg(tmp_path)), "--generation", "nope"])
     with pytest.raises(SystemExit):
