@@ -1,0 +1,102 @@
+"""T73 第 1、2 步: 单颗晶体的光学常数 → 光子追踪 → 各层的直接曝光、光晕、径向分布。"""
+import ctypes, os, subprocess, tempfile
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+
+from . import recipe as R
+
+HERE = Path(__file__).resolve().parent
+NC, NQ = 101, 2049
+EDGES = np.r_[np.arange(0, 60, .5), np.arange(60, 3000, 10.0), 3000.0]          # µm: 近处 0.5 (MTF), 远处 10 (光晕)
+D_ = ctypes.c_double; PD = np.ctypeslib.ndpointer(np.float64, flags="C"); PI = np.ctypeslib.ndpointer(np.int32, flags="C")
+
+
+@lru_cache(1)
+def lib():
+    so = Path(tempfile.gettempdir()) / f"film800t_{os.getuid()}_{int((HERE / 'transport.c').stat().st_mtime)}.so"
+    if not so.exists():
+        tmp = so.with_suffix(f".{os.getpid()}"); subprocess.run(["gcc", "-O3", "-march=native", "-ffast-math", "-fno-finite-math-only", "-shared", "-fPIC", "-o", str(tmp), str(HERE / "transport.c"), "-lm"], check=True); os.replace(tmp, so)
+    L = ctypes.CDLL(str(so)); L.plate_table.argtypes = [D_] * 7 + [PD] * 4; L.plate_table.restype = None
+    L.trace.argtypes = [ctypes.c_int, PD, PD, PD, ctypes.c_int, PI] + [PD] * 8 + [ctypes.c_int, PI, PD, PD, PD, ctypes.c_int, D_, D_, D_, D_, D_, D_, ctypes.c_long, ctypes.c_uint64, ctypes.c_int, PD, PD, PD, PD]; return L
+
+
+def plate(D, t, nc, ng, lam, sig=R.SIG_D):
+    o = [np.zeros(NC) for _ in range(4)]; lib().plate_table(D, sig, t, nc.real, nc.imag, ng, lam, *o); return dict(zip(("sca", "abs", "ext_optical", "g"), o))
+
+
+def mie(x, m, nang=721):
+    """Bohren–Huffman: 尺寸参数 x, 相对折射率 m → Q_ext, Q_sca, 各角度的散射强度 (cosθ 由 1 到 −1 按角度等分)"""
+    n = int(x + 4 * x ** (1 / 3) + 2); mx = m * x; nm = int(max(n, abs(mx)) + 16); d = np.zeros(nm + 1, complex)
+    for i in range(nm, 0, -1): d[i - 1] = i / mx - 1 / (d[i] + i / mx)
+    psi0, psi1, chi0, chi1 = np.cos(x), np.sin(x), -np.sin(x), np.cos(x); mu = np.cos(np.linspace(0, np.pi, nang)); pi0, pi1 = np.zeros(nang), np.ones(nang); S1 = np.zeros(nang, complex); S2 = S1.copy(); ext = sca = 0.0
+    for k in range(1, n + 1):
+        psi = (2 * k - 1) * psi1 / x - psi0; chi = (2 * k - 1) * chi1 / x - chi0; xi, xi1 = psi - 1j * chi, psi1 - 1j * chi1
+        a = ((d[k] / m + k / x) * psi - psi1) / ((d[k] / m + k / x) * xi - xi1); b = ((m * d[k] + k / x) * psi - psi1) / ((m * d[k] + k / x) * xi - xi1)
+        ext += (2 * k + 1) * (a + b).real; sca += (2 * k + 1) * (abs(a) ** 2 + abs(b) ** 2); tau = k * mu * pi1 - (k + 1) * pi0; f = (2 * k + 1) / (k * (k + 1)); S1 += f * (a * pi1 + b * tau); S2 += f * (a * tau + b * pi1)
+        pi0, pi1 = pi1, ((2 * k + 1) * mu * pi1 - (k + 1) * pi0) / k; psi0, psi1, chi0, chi1 = psi1, psi, chi1, chi
+    return 2 / x ** 2 * ext, 2 / x ** 2 * sca, (abs(S1) ** 2 + abs(S2) ** 2) / 2
+
+
+def sphere(D, nc, ng, lam, sig=.15):
+    """球形晶体 (直径对数正态): 按面积平均的 Q_sca, Q_abs 与 cosθ 的逆分布表"""
+    th = np.linspace(0, np.pi, 721); z = np.linspace(-2, 2, 9); w = np.exp(-z ** 2 / 2); d = D * np.exp(sig * z + 1.5 * sig ** 2); I = np.zeros(721); qs = qa = 0.0; w /= w.sum()
+    for a, b in zip(d, w): e, s, i = mie(np.pi * a * ng / lam, nc / ng); qs += b * s; qa += b * (e - s); I += b * i * a ** 0
+    p = I * np.sin(th); c = np.r_[0, np.cumsum((p[1:] + p[:-1]) / 2)]; c /= c[-1]; return qs, qa, np.interp(np.linspace(0, 1, NQ), c, np.cos(th))
+
+
+BANDS = {"R": (565, 740), "G": (470, 620), "B": (380, 530)}           # 每种增感染料的光谱范围 (nm); 范围外是晶体本身或杂散吸收
+LAM = np.arange(400, 721, 20)                                         # 追踪的波长 (nm)
+
+
+@lru_cache(1)
+def official_sensitivity():
+    """柯达 5219 官方光谱感光度 [O] → (波长 nm, (81, 3) 按光子计的相对灵敏度 R G B, 各自峰值 1)"""
+    from filmlab.stocks import WAVELENGTHS, load_stock
+    s = 10.0 ** load_stock("kodak_vision3_500t").log_sensitivity / WAVELENGTHS[:, None]; return WAVELENGTHS, s / s.max(0)
+
+
+def dye_cross_section(record, shape=None):
+    """增感染料每分子的吸收截面 (nm², 自然对数) 随波长: 形状取官方光谱感光度 (或 shape 修正后), 积分由振子强度定 (∫ε dν̃ = 2.315e8·f)。"""
+    w, s = official_sensitivity(); y = s[:, "RGB".index(record)] * ((w >= BANDS[record][0]) & (w <= BANDS[record][1])); y = y if shape is None else y * np.interp(w, *shape); nu = 1e7 / w
+    return w, y * 2.315e8 * R.DYE_F / abs(np.trapezoid(y, nu)) * 3.823e-21 * 1e14
+
+
+def crystal_index(c, lam, a_dye):
+    """复折射率: 虚部使薄板的吸收等于 (两面的染料, 按晶面处的场强) + (晶体本身)。a_dye = 两面染料在均匀场里的吸收 (自然对数)"""
+    n, ng = R.n_agbr(lam), R.n_gel(lam); k = R.alpha_intrinsic(lam, c.iodide) * lam / (4 * np.pi)
+    if a_dye <= 0: return complex(n, k)
+    kc = 2 * np.pi * n / lam; r = (n - ng) / (n + ng); e = np.exp(1j * kc * c.t); den = 1 - r ** 2 * e ** 2; T = (1 - r ** 2) * e / den; Rr = -r + (2 * ng / (n + ng)) / den * r * e ** 2 * (2 * n / (n + ng))
+    want = a_dye * .5 * (abs(1 + Rr) ** 2 + abs(T) ** 2)                 # 晶面切向场强的平均
+    def ab(k_): q = complex(n, k_); kq = 2 * np.pi * q / lam; rr = (q - ng) / (q + ng); e = np.exp(1j * kq * c.t); den = 1 - rr ** 2 * e ** 2; T = (1 - rr ** 2) * e / den; b = -rr + (2 * ng / (q + ng)) / den * rr * e ** 2 * (2 * q / (q + ng)); return 1 - abs(T) ** 2 - abs(b) ** 2
+    target = 1 - np.exp(-want) + ab(k); lo, hi = 0.0, 1.0
+    for _ in range(50): m = (lo + hi) / 2; lo, hi = (m, hi) if ab(m) < target else (lo, m)
+    return complex(n, (lo + hi) / 2)
+
+
+def filter_alpha(layer, lam):
+    """溶解 / 微晶滤光染料 (1/µm)。黄滤光染料 [A]: 440 nm 处密度 0.75, 500 nm 以上透明; 只影响蓝光"""
+    return .75 * np.log(10) / layer.um / (1 + np.exp((lam * 1000 - 490) / 9)) if layer.filter == "yellow" else 0.0
+
+
+def trace(lam_nm, photons=1_000_000, seed=1, *, stack=R.STACK, base_um=R.BASE_UM, shrink=R.SHRINK, plate_rho=0.0, shapes=None, dye_scale=1.0, cos0=1.0, sig=R.SIG_D, scat=1.0, n_top=1.0, n_bot=1.0, n_base=R.N_BASE, absorb=None):
+    """一个波长 → dict(names, record, hist (类型, 直接 / 返回, 半径), escape, angle)。hist 归一为 "每个进入乳剂的光子"。
+    absorb: 各层另加的溶解染料吸收 (1/µm, 自然对数), 长度 = 层数; n_top / n_bot: 片外介质"""
+    lam = lam_nm / 1000; ng = R.n_gel(lam); rho = R.dye_per_nm2()[0]; P, S, names, rec = [], [], [], []
+    for il, l in enumerate(stack):
+        for c in l.crystals:
+            w, x = dye_cross_section(c.record, (shapes or {}).get(c.record)) if c.record else (np.array([0, 1e4]), np.zeros(2)); x = float(np.interp(lam_nm, w, x)) * dye_scale
+            if c.t:
+                nc = crystal_index(c, lam, 2 * rho * x * R.DYE_ORIENT); q = plate(c.D, c.t, nc, ng, lam, sig); P.append((il, R.number_density(c) * np.exp(R.SIG_D ** 2 - sig ** 2), c.D, sig, c.t, nc.real, nc.imag, q["sca"] * scat, q["abs"], c))
+            else:
+                k = (6 / c.D * rho * x + R.alpha_intrinsic(lam, c.iodide)) * lam / (4 * np.pi); qs, qa, mu = sphere(c.D, complex(R.n_agbr(lam), k), ng, lam); a = R.number_density(c) * np.pi / 4 * c.D ** 2 / l.um; S.append((il, qs * a, qa * a, mu, c))
+    h = np.array([l.um for l in stack] + [base_um]); n = np.array([ng] * len(stack) + [n_base]); al = np.array([filter_alpha(l, lam) for l in stack] + [0.0]) + (0.0 if absorb is None else np.r_[absorb, 0.0]); f = lambda j: np.array([p[j] for p in P], float); nb = len(EDGES) - 1; H = np.zeros((len(P) + len(S), 2, nb + 1)); esc, ang = np.zeros(4), np.zeros(90)
+    lib().trace(len(h), h, n, al, len(P), np.array([p[0] for p in P], np.int32), *[f(j) for j in range(1, 7)], np.concatenate([p[7] for p in P]), np.concatenate([p[8] for p in P]), len(S), np.array([s[0] for s in S], np.int32), np.array([s[1] for s in S]), np.array([s[2] for s in S]), np.concatenate([s[3] for s in S]), NQ, lam, shrink, plate_rho, cos0, n_top, n_bot, photons, seed, nb, EDGES, H, esc, ang)
+    cs = [p[-1] for p in P] + [s[-1] for s in S]; return dict(lam=lam_nm, names=[c.name for c in cs], record=[c.record for c in cs], hist=H / photons, escape=esc / photons, angle=ang / photons)
+
+
+def mtf(hist, f, exact=False):
+    """径向吸收分布 (各环的光子数) → 频率 f (c/mm) 处的 MTF (环内均匀, 零阶 Hankel 变换)"""
+    from scipy.special import j1
+    r = EDGES; k = 2 * np.pi * np.asarray(f, float)[:, None] / 1000; F = lambda x: np.where(x > 0, x * j1(k * x) / k, 0.0); a = 2 * (F(r[1:]) - F(r[:-1])) / (r[1:] ** 2 - r[:-1] ** 2); return a @ hist[:-1] / hist.sum()

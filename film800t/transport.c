@@ -60,9 +60,9 @@ static void rotate(double *d, double ct, double ph) { double st = sqrt(fmax(0, 1
 
 /* 返回 0。hist: [类型][直接 0 / 返回 1][nb + 1 (溢出)] 的吸收光子数; 类型 = 平板 np 种, 然后球形 ns 种。
  * esc: 顶面逸出 / 背面逸出 / 溶解染料吸收 / 未完成; ang: 首次到达片基背面的角度分布 (90 格, 片基内);
- * plate_rho: 相机压片板的漫反射率 (0 = 黑)。sph_*: [球形种类]; sph_mu: 逆分布表 [ns][nq]。 */
+ * plate_rho: 相机压片板的漫反射率 (0 = 黑)。ntop / nbot: 片子上、下方介质的折射率 (空气 1; 浸液测量用匹配值)。sph_*: [球形种类]; sph_mu: 逆分布表 [ns][nq]。 */
 int trace(int nl, const double *h, const double *n, const double *alpha, int np, const int *pl, const double *pN, const double *pD, const double *psig, const double *pt, const double *pnr, const double *pni, const double *pQs, const double *pQa,
-          int ns, const int *sl, const double *sph_s, const double *sph_a, const double *sph_mu, int nq, double lam, double shrink, double plate_rho, double cos0, long nphot, uint64_t sd, int nb, const double *edges, double *hist, double *esc, double *ang) {
+          int ns, const int *sl, const double *sph_s, const double *sph_a, const double *sph_mu, int nq, double lam, double shrink, double plate_rho, double cos0, double ntop, double nbot, long nphot, uint64_t sd, int nb, const double *edges, double *hist, double *esc, double *ang) {
     init_E(); Rng r; seed(&r, sd); Plate *P = malloc(sizeof(Plate) * (np + 1)); double *z = malloc(sizeof(double) * (nl + 1)), *ext = calloc((size_t)(np + 1) * NC, sizeof(double)), *tot = calloc((size_t)nl * NC, sizeof(double)), *mx = calloc(np + 1, sizeof(double)); z[0] = 0; for (int i = 0; i < nl; i++) z[i + 1] = z[i] + h[i];
     for (int j = 0; j < np; j++) P[j] = (Plate){pl[j], pN[j], pD[j], psig[j], pt[j], pnr[j], pni[j], pQs + j * NC, pQa + j * NC};
     for (int j = 0; j < np; j++) for (int i = 0; i < NC; i++) { double c = (double)i / (NC - 1), v = geom(&P[j], c) * (P[j].Qs[i] + P[j].Qa[i]); if (v > mx[j]) mx[j] = v; }
@@ -75,7 +75,7 @@ int trace(int nl, const double *h, const double *n, const double *alpha, int np,
             if (++ev > 200000) { esc[3]++; break; }
             double mu = fabs(d[2]), sg = lut(tot + l * NC, mu), bz = d[2] > 0 ? z[l + 1] : z[l], db = mu > 1e-12 ? (bz - zz) / d[2] : 1e30, dc = sg > 0 ? tau / sg : 1e30; if (db < 0) db = 0;
             if (dc >= db) {                                                   /* 到层边界 */
-                x[0] += d[0] * db; x[1] += d[1] * db; zz = bz; tau -= db * sg; if (tau < 0) tau = 0; int m = d[2] > 0 ? l + 1 : l - 1; double n1 = n[l], n2 = (m < 0 || m >= nl) ? 1.0 : n[m], ct = mu, R = n1 == n2 ? 0 : fresnel(mu, n1, n2, &ct);
+                x[0] += d[0] * db; x[1] += d[1] * db; zz = bz; tau -= db * sg; if (tau < 0) tau = 0; int m = d[2] > 0 ? l + 1 : l - 1; double n1 = n[l], n2 = m < 0 ? ntop : m >= nl ? nbot : n[m], ct = mu, R = n1 == n2 ? 0 : fresnel(mu, n1, n2, &ct);
                 if (m >= nl && first) { int b = (int)(acos(mu) * 180 / M_PI); ang[b > 89 ? 89 : b]++; first = 0; }
                 if (n1 == n2) { l = m; continue; }
                 if (U(&r) < R) { d[2] = -d[2]; if (m >= nl) ret = 1; continue; }
