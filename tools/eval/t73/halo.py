@@ -1,10 +1,10 @@
 """T73 O2′ / O3′: 锁定的 5219 配方 → 光晕能量与形状, 对 T68 的实测 (docs/tasks/T73_800T_PHYSICAL.md 第 4、5.9 节)。
-    FILMLAB_DATA=… python3 tools/eval/t73/halo.py [每波长光子数] [输出 npz 前缀]"""
+    FILMLAB_DATA=… python3 tools/eval/t73/halo.py 配方名或 json [每波长光子数]"""
 import json, sys, time
 from pathlib import Path
 import numpy as np
 HERE = Path(__file__).resolve().parent; sys.path.insert(0, str(HERE.parents[2]))
-from film800t import develop as V, identify as I, optics as O, recipe as R                                             # noqa: E402
+from film800t import develop as V, identify as I, optics as O, recipe as R, store                                             # noqa: E402
 
 ED = np.array([0, 40, 80, 120, 160, 200, 240, 280, 320, 370, 420, 480, 560, 660, 800, 1000, 1300, 1700.])
 RINGS = np.array([0, 30, 60, 150, 250, 400, 600, 1000, 3001.]); MEASURED = (.003, .009, .046, .170, .364, .198, .151, .060)
@@ -13,6 +13,7 @@ RED = ("快青", "中青", "慢青", "亚微米R1", "亚微米R2")
 
 
 def recipe():
+    """5.9 锁定的第一份配方 (只由特性曲线反推)"""
     r = json.load(open(HERE.parents[2] / "film800t/data/recipe_5219.json")); v = np.array(r["v"]); u = I.unpack(v); return r, v, u, R.stack_5219(u["silver"], u["fast"])
 
 
@@ -52,10 +53,12 @@ def bulbs(s, film, k, levels=(2,), verbose=True):
     return o, m, rows
 
 
-if __name__ == "__main__":
-    N = int(float(sys.argv[1])) if len(sys.argv) > 1 else 1_000_000; r, v, u, stack = recipe(); film, k = I.film_of(v, r["absorbed"], u["fast"]); print("实测 (T68) 返回 ÷ 直接 0.039 (0.034–0.046), 分布", MEASURED)
-    for nm, b in (("没有中性吸收 (正式)", 0.0), ("中性 0.032 D 在片基 (敏感度)", .032)):
-        t = time.time(); s = O.solve(N, wl=I.WL, stack=stack, base_density=b); print(f"== {nm}, 每波长 {N} 光子, {time.time() - t:.0f} s, 光谱形状误差 {np.round(s['spectral_error'], 3)}")
-        for T in (3200, 2830): q, d = summary(s, T); print(f"   {T} K 返回 ÷ 直接", {a: round(x, 4) for a, x in q.items()}, "快青分布", d.round(3).tolist())
-        for lv in ((2,), (3,)): print("  中档三帧 (留出)" if lv == (2,) else "  亮档三帧 (只报告)"); bulbs(s, film, k, lv)
-        if len(sys.argv) > 2: np.savez_compressed(f"{sys.argv[2]}_{'0' if b == 0 else 'n'}.npz", wl=s["wl"], names=s["names"], record=s["record"], hist=s["hist"], escape=s["escape"], angle=s["angle"])
+def main(name, N):
+    """5.11 以后的配方: store 里的 json"""
+    b = store.load(name); film, k = store.make(b); t = time.time(); s = O.solve(N, wl=I.WL, stack=b["stack"], absorber=b["absorber"], **b["info"].get("optics", {})); store.save_optics(name, s); print(f"== {name}, 每波长 {N} 光子, {time.time() - t:.0f} s, 光谱形状误差 {np.round(s['spectral_error'], 3)}"); print("实测 (T68) 返回 ÷ 直接 0.039 (0.034–0.046), 分布", MEASURED)
+    for T in (3200, 2830): q, d = summary(s, T); print(f"   {T} K 返回 ÷ 直接", {a: round(x, 4) for a, x in q.items()}, "快青分布", d.round(3).tolist())
+    q = summary(s, 3200)[0]["快青"]; print("O2 快青 3200 K %.4f (0.027–0.055)" % q, "通过" if .027 <= q <= .055 else "不通过")
+    for lv in ((2,), (3,)): print("  中档三帧 (留出)" if lv == (2,) else "  亮档三帧 (只报告)"); o, _, _ = bulbs(s, film, k, lv); print("  O3 平均 %.2f 档 (≤ 0.50)" % o, "通过" if o <= .5 else "不通过") if lv == (2,) else None
+
+
+if __name__ == "__main__": main(sys.argv[1], int(float(sys.argv[2])) if len(sys.argv) > 2 else 1_000_000)

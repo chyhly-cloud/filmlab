@@ -11,19 +11,33 @@ from . import develop as V, optics as O, recipe as R
 SIZE_X, SIZE_W = np.polynomial.hermite_e.hermegauss(15); SIZE_W = SIZE_W / SIZE_W.sum()
 
 
-def quantum_silver(c, lam, sig_q=0.0):
-    """可显影晶体的"有效个体" (体积加权平均体积, µm³): 每像素银量的方差 ÷ 均值。lam: 平均每颗吸收的光子数"""
-    s = R.SIG_D if c.t else .15; d = c.D * np.exp(s * SIZE_X) if c.t else c.D * np.exp(s * SIZE_X - 1.5 * s * s); a = d ** 2 / (c.D ** 2 * (np.exp(2 * s * s) if c.t else np.exp(-s * s))); v = np.pi / 4 * d ** 2 * c.t if c.t else np.pi / 6 * d ** 3
-    x = np.linspace(-12, 14, 261); q = np.exp(sig_q * V.Z_); p = (V.W_ * V.gammainc(V.R_PHOTONS, V.QE * np.exp(x)[:, None, None] * a[:, None] * q)).sum(-1); m = (SIZE_W * v * p).sum(1); y = np.where(m > 1e-30, (SIZE_W * v * v * p).sum(1) / np.maximum(m, 1e-300), (SIZE_W * v * v).sum() / (SIZE_W * v).sum())
-    return np.interp(np.log(np.maximum(lam, 1e-12)), x, y)
+def quantum_silver(c, lam, sig_q=0.0, qe=V.QE):
+    """可显影晶体的"有效个体" (µm³): 每像素显影银的方差 ÷ (均值 × 平均显影比例), 即 <v²s²p><vp> / <vsp>², s = 该尺寸的还原速率 (∝ 1 / 同体积球直径)。lam: 平均每颗吸收的光子数"""
+    s = R.SIG_D if c.t else .15; d = c.D * np.exp(s * SIZE_X) if c.t else c.D * np.exp(s * SIZE_X - 1.5 * s * s); a = d ** 2 / (c.D ** 2 * (np.exp(2 * s * s) if c.t else np.exp(-s * s))); v = np.pi / 4 * d ** 2 * c.t if c.t else np.pi / 6 * d ** 3; g = v ** (-1 / 3)
+    x = np.linspace(-12, 14, 261); q = np.exp(sig_q * V.Z_); p = (V.W_ * V.gammainc(V.R_PHOTONS, qe * np.exp(x)[:, None, None] * a[:, None] * q)).sum(-1); e = lambda y: (SIZE_W * y * p).sum(1); lim = lambda y: (SIZE_W * y).sum()
+    y = np.where(e(v) > 1e-25, e(v * v * g * g) * e(v) / np.maximum(e(v * g), 1e-300) ** 2, lim(v * v * g * g) * lim(v) / lim(v * g) ** 2); return np.interp(np.log(np.maximum(lam, 1e-12)), x, y)
+
+
+def packing(film):
+    """晶体排布的压缩率 S(0): 平板当作随机取向的薄圆盘 (Onsager 第二维里系数), 三维晶体当作硬球; 数密度取湿涂层的 (干厚 × SHRINK)。没有自由参数。→ (类,)"""
+    out = []
+    for i, c in film.classes:
+        w = film.layers[i].um * R.SHRINK; s = 0.0
+        for o in film.layers[i].crystals:
+            n = R.number_density(o) / w; s += n * (np.pi ** 2 / 16 * c.D * o.D * (c.D + o.D) if c.t and o.t else 4 * np.pi / 3 * ((R_(c) + R_(o)) ** 3))
+        out.append(1 / (1 + s))
+    return np.array(out)
+
+
+def R_(c): return .5 * V.eq_diameter(c)
 
 
 def silver(film, H, px_um, rng=None):
-    """H: dict 晶体名 → 曝光图 (lx·s)。→ (…, 类) 可显影的银 mmol/m² (float32); rng 给出时按晶体个数的泊松起伏抽样"""
-    out = []
-    for _, c in film.classes:
-        lam = film.absorbed[c.name] * np.asarray(H[c.name], float); tot = c.ag / R.M_AG * 1e3; s = tot * V.developable(c, lam, film.sig_q)
-        if rng is not None and tot > 0: g = quantum_silver(c, lam, film.sig_q) * R.RHO_AGBR / R.M_AGBR * 1e-12 * 1e3 / (px_um ** 2 * 1e-12); s = rng.poisson(np.maximum(s, 0) / g) * g                     # 一个有效个体在一个像素里等于多少 mmol/m²
+    """H: dict 晶体名 → 曝光图 (lx·s)。→ (…, 类) 可显影的银 mmol/m² (float32); rng 给出时按晶体个数的起伏抽样 (泊松, 再按排布压缩)"""
+    out = []; pk = packing(film)
+    for j, (_, c) in enumerate(film.classes):
+        lam = film.absorbed[c.name] * np.asarray(H[c.name], float); tot = c.ag / R.M_AG * 1e3; P = V.developable(c, lam, film.sig_q, film.qe); s = tot * P
+        if rng is not None and tot > 0: g = quantum_silver(c, lam, film.sig_q, film.qe) * R.RHO_AGBR / R.M_AGBR * 1e3 / px_um ** 2 * (1 - P * (1 - pk[j])); s = rng.poisson(np.maximum(s, 0) / g) * g                     # 一个有效个体在一个像素里等于多少 mmol/m²
         out.append(s.astype(np.float32))
     return np.stack(out, -1)
 
@@ -51,7 +65,7 @@ def _freq(h, w, px_um): return np.hypot(np.fft.fftfreq(h, px_um / 1000)[:, None]
 
 def transfer(hist, direct_total, f):
     """径向吸收分布 (环) → 频率 f 处的传递函数, 归一到直接吸收 = 1"""
-    t = np.r_[0, np.geomspace(.02, max(f.max(), 1), 400)]; return np.interp(f, t, O.mtf(hist, t) * hist.sum() / direct_total) if hist.sum() > 0 else np.zeros_like(f)
+    t = np.r_[1e-3, np.geomspace(.02, max(f.max(), 1), 400)]; return np.interp(f, t, O.mtf(hist, t) * hist.sum() / direct_total) if hist.sum() > 0 else np.zeros_like(f)
 
 
 def expose(Hrec, sol, film, px_um, spectrum, halo=True):

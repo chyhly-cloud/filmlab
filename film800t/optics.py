@@ -61,14 +61,15 @@ CHART_END = {"R": 680.0, "G": 600.0, "B": 530.0}                        # 官方
 KT_LN10 = 8.617e-5 * 296 * np.log(10)                                   # eV, 室温
 
 
-@lru_cache(4)
-def official_sensitivity(tail="kT"):
+@lru_cache(64)
+def official_sensitivity(tail="kT", edge=0.0):
     """柯达 5219 官方光谱感光度 [O] → (波长 nm, (81, 3) 按光子计的相对灵敏度 R G B, 各自峰值 1)。
     官方图到 680 / 600 / 530 nm 为止。之后 tail = "kT": 吸收边的玻尔兹曼尾, 每低 kT ln10 能量降 10 倍 (红端 0.44 / 10 nm, 与官方曲线末端实测斜率 0.44 相同); "archive": 档案里的外推 (0.34 → 0.19 / 10 nm, 越来越缓)"""
     from filmlab.stocks import WAVELENGTHS as W, load_stock
     s = 10.0 ** load_stock("kodak_vision3_500t").log_sensitivity / W[:, None]
     if tail == "kT":
         for c, q in enumerate("RGB"): e = CHART_END[q]; o = W > e; s[o, c] = np.interp(e, W, s[:, c]) * 10.0 ** (-(1239.84 / e - 1239.84 / W[o]) / KT_LN10)
+    if edge: x = np.clip((W - 640.0) / 30, 0, 1); s[:, 0] = np.interp(W - edge * x * x * (3 - 2 * x), W, s[:, 0])                # 红层长波边平移 edge nm (读图误差)
     return W, s / s.max(0)
 
 
@@ -116,26 +117,38 @@ def filter_alpha(layer, lam, stack=None, masks=True):
     return a
 
 
-ABSORBER = {"R": (655., 110.), "G": (545., 90.), "B": (440., 90.)}                 # 可溶性吸收染料 (清晰度染料) 的峰位与半高宽 nm [A]: 均匀分布在各层, 冲洗时溶掉
+ABSORBER = {"R": (655., 58., 25.), "G": (545., 45., 25.), "B": (440., 45., 35.)}
+# 可溶性吸收染料 (清晰度染料): 峰位、短波半宽、长波半宽 nm; 均匀分布在各层, 冲洗时溶掉。R 的峰位与短波半宽 [P, EP 0,246,553 表 II: 峰 630–682, 600 nm 处为峰值的 0.33–0.79];
+# 长波半宽 [L/A: 五次甲川染料长波边陡, 溶液里 16–20 nm, 明胶里变宽]; G、B [A, 同类短链染料]
 
 
 def absorber_alpha(density, lam, stack):
-    """density: dict R / G / B → 峰值密度 (垂直穿过整个乳剂)。→ 1/µm (自然对数), 各层相同"""
-    return sum(d * np.exp(-4 * np.log(2) * ((lam * 1000 - ABSORBER[q][0]) / ABSORBER[q][1]) ** 2) for q, d in density.items()) * np.log(10) / sum(l.um for l in stack)
+    """density: dict R / G / B → 峰值密度 (垂直穿过整个乳剂), 可另给 "shape" (同 ABSORBER 的格式)。→ 1/µm (自然对数), 各层相同"""
+    sh = {**ABSORBER, **density.get("shape", {})}; o = 0.0
+    for q in "RGB": c, lo, hi = sh[q]; x = lam * 1000 - c; o += density.get(q, 0.0) * np.exp(-np.log(2) * (x / (lo if x < 0 else hi)) ** 2)
+    return o * np.log(10) / sum(l.um for l in stack)
 
 
-def trace(lam_nm, photons=1_000_000, seed=1, *, stack=R.STACK, base_um=R.BASE_UM, shrink=R.SHRINK, plate_rho=0.0, shapes=None, dye_scale=1.0, cos0=1.0, sig=R.SIG_D, scat=1.0, n_top=1.0, n_bot=1.0, n_base=R.N_BASE, absorb=None, masks=True, layering=None, base_density=0.0, absorber=None):
+def rough_factor(D, rough):
+    """三维晶体的散射相对同体积球: 小晶体 1 (V2, US 4,693,964: 18 个数给出 0.93), 2.2 µm 处取满 rough (V1, US 4,439,520), 之间按 log D 内插"""
+    return 1 + (rough - 1) * float(np.clip(np.log(D / .6) / np.log(2.2 / .6), 0, 1))
+
+
+def trace(lam_nm, photons=1_000_000, seed=1, *, stack=R.STACK, base_um=R.BASE_UM, shrink=R.SHRINK, plate_rho=0.0, shapes=None, dye_scale=1.0, cos0=1.0, sig=R.SIG_D, scat=1.0, n_top=1.0, n_bot=1.0, n_base=R.N_BASE, absorb=None, masks=True, layering=None, base_density=0.0, absorber=None, impurity=0.0, rough=1.0):
     """一个波长 → dict(names, record, hist (类型, 直接 / 返回, 半径), escape, angle)。hist 归一为 "每个进入乳剂的光子"。
-    absorb: 各层另加的溶解染料吸收 (1/µm, 自然对数), 长度 = 层数; n_top / n_bot: 片外介质"""
-    lam = lam_nm / 1000; ng = R.n_gel(lam); rho = R.dye_per_nm2()[0]; P, S, names, rec = [], [], [], []
+    absorb: 各层另加的溶解染料吸收 (1/µm, 自然对数), 长度 = 层数; n_top / n_bot: 片外介质;
+    impurity: 平板乳剂里非平板晶体占投影面积的比例 (体积与平板晶体相同, 只散射); rough: 大颗粒三维晶体的散射倍数"""
+    lam = lam_nm / 1000; ng = R.n_gel(lam); rho = R.dye_per_nm2()[0]; P, S, X = [], [], []
     for il, l in enumerate(stack):
         for c in l.crystals:
             w, x = dye_cross_section(c.record, (shapes or {}).get(c.record)) if c.record else (np.array([0, 1e4]), np.zeros(2)); x = float(np.interp(lam_nm, w, x)) * dye_scale * (layering or R.LAYERING)[c.record]
             if c.t:
-                nc = crystal_index(c, lam, 2 * rho * x * R.DYE_ORIENT); cdf, qs = plate_dir(c.D, c.t, nc, ng, lam, sig); P.append((il, R.number_density(c) * np.exp(R.SIG_D ** 2 - sig ** 2), c.D, sig, c.t, cdf.ravel(), qs * scat, absorptance(c.t, nc, ng, lam), c))
+                nc = crystal_index(c, lam, 2 * rho * x * R.DYE_ORIENT); cdf, qs = plate_dir(c.D, c.t, nc, ng, lam, sig); N = R.number_density(c); d3 = (1.5 * c.D ** 2 * c.t) ** (1 / 3); r3 = d3 ** 2 / c.D ** 2; f3 = impurity / (r3 * (1 - impurity) + impurity)       # 非平板晶体的个数比例
+                P.append((il, N * (1 - f3) * np.exp(R.SIG_D ** 2 - sig ** 2), c.D, sig, c.t, cdf.ravel(), qs * scat, absorptance(c.t, nc, ng, lam), c))
+                if f3 > 0: q3, _, mu = sphere(d3, complex(R.n_agbr(lam), 0), ng, lam); X.append((il, q3 * rough_factor(d3, rough) * N * f3 * np.pi / 4 * d3 ** 2 / l.um, 0.0, mu, R.Crystal("杂 " + c.name, "", d3, 0, 0, 0)))
             else:
-                k = (6 / c.D * rho * x + R.alpha_intrinsic(lam, c.iodide)) * lam / (4 * np.pi); qs, qa, mu = sphere(c.D, complex(R.n_agbr(lam), k), ng, lam); a = R.number_density(c) * np.pi / 4 * c.D ** 2 / l.um; S.append((il, qs * a, qa * a, mu, c))
-    h = np.array([l.um for l in stack] + [base_um]); n = np.array([ng] * len(stack) + [n_base]); al = np.array([filter_alpha(l, lam, stack, masks) for l in stack] + [base_density * np.log(10) / base_um]) + (0.0 if absorb is None else np.r_[absorb, 0.0]) + (np.r_[np.full(len(stack), absorber_alpha(absorber, lam, stack)), 0.0] if absorber else 0.0); f = lambda j: np.array([p[j] for p in P], float); cat = lambda v: np.concatenate(v) if v else np.zeros(1); nb = len(EDGES) - 1; H = np.zeros((len(P) + len(S), 2, nb + 1)); esc, ang = np.zeros(4), np.zeros(90)
+                k = (6 / c.D * rho * x + R.alpha_intrinsic(lam, c.iodide)) * lam / (4 * np.pi); qs, qa, mu = sphere(c.D, complex(R.n_agbr(lam), k), ng, lam); a = R.number_density(c) * np.pi / 4 * c.D ** 2 / l.um; S.append((il, qs * a * rough_factor(c.D, rough), qa * a, mu, c))
+    S += X; h = np.array([l.um for l in stack] + [base_um]); n = np.array([ng] * len(stack) + [n_base]); al = np.array([filter_alpha(l, lam, stack, masks) for l in stack] + [base_density * np.log(10) / base_um]) + (0.0 if absorb is None else np.r_[absorb, 0.0]) + (np.r_[np.full(len(stack), absorber_alpha(absorber, lam, stack)), 0.0] if absorber else 0.0); f = lambda j: np.array([p[j] for p in P], float); cat = lambda v: np.concatenate(v) if v else np.zeros(1); nb = len(EDGES) - 1; H = np.zeros((len(P) + len(S), 2, nb + 1)); esc, ang = np.zeros(4), np.zeros(90)
     lib().trace(len(h), h, n, al, len(P), np.array([p[0] for p in P], np.int32), *[f(j) for j in range(1, 5)], cat([p[5] for p in P]), cat([p[6] for p in P]), cat([p[7] for p in P]), len(S), np.array([s[0] for s in S], np.int32), np.array([s[1] for s in S]), np.array([s[2] for s in S]), cat([s[3] for s in S]), NQ, lam, shrink, plate_rho, cos0, n_top, n_bot, photons, seed, nb, EDGES, H, esc, ang)
     cs = [p[-1] for p in P] + [s[-1] for s in S]; return dict(lam=lam_nm, names=[c.name for c in cs], record=[c.record for c in cs], hist=H / photons, escape=esc / photons, angle=ang / photons)
 
@@ -153,11 +166,11 @@ def _solve_job(a):
     lam, photons, shapes, kw = a; r = trace(lam, photons, seed=lam, shapes=shapes, **kw); return r
 
 
-def solve(photons=200_000, rounds=4, wl=tuple(range(400, 741, 20)), procs=4, verbose=False, **kw):
+def solve(photons=200_000, rounds=4, wl=tuple(range(400, 741, 20)), procs=4, verbose=False, edge=0.0, **kw):
     """全部波长的追踪, 染料光谱形状自洽: 迭代到 "快层每颗晶体的直接吸收" 随波长的形状 = 官方光谱感光度 (吸收总量由染料分子数与振子强度固定, 不动)。
     → dict(wl, names, record, hist (波长, 类型, 直接 / 返回, 半径), escape, angle, shapes)"""
     from multiprocessing import Pool
-    W, s = official_sensitivity(); shapes = None; wl = np.array(wl)
+    W, s = official_sensitivity(edge=edge); shapes = None; wl = np.array(wl)
     with Pool(procs) as p:
         for k in range(rounds):
             out = p.map(_solve_job, [(int(l), photons if k == rounds - 1 else photons // 4, shapes, kw) for l in wl], chunksize=1); H = np.array([o["hist"] for o in out]); rec = out[0]["record"]; new = {}; err = []

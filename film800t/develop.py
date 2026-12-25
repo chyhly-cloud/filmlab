@@ -49,6 +49,7 @@ class Process:
     ph: float
     celsius: float
     seconds: float
+    rate: float = 1.0                # 可显影晶体的还原速率相对 ECN-2 标准条件 (显影剂、浓度、pH、温度合在一起)。C-41 的数随配方存 (cd4_ratio): 由 CineStill 官方 C-41 曲线定一个三层共用的数, 没有查到独立数据
 
 
 ECN2 = Process("ECN-2", "CD-3", 4.0 / 436.5, 2.0 / 126.04, 1.20 / 102.89, 10.25, 41.1, 180.0)
@@ -63,6 +64,7 @@ class Kinetics:
     k_s: float = 2e3                 # 亚硫酸盐消耗 QDI 的速率常数 L/(mol·s)
     k_c: float = 1.0e3               # 成色剂分散体与氧化显影剂 L/(mol·s) [P, US 6,015,657 表 IV: 220–6500; US 5,104,776: 1390]
     k_ils: float = 1.0e4             # 隔层清除剂, 比成色剂快约 10 倍 [A]
+    k_y: float = 1.0                 # 黄成色剂的反应速率 ÷ 青、品 [P, US 4,106,942: 相对青成色剂 0.32–0.56]
     d_q: float = 200.0               # QDI 在湿明胶里的扩散系数 µm²/s [L, 小分子 1–3 ×10⁻⁶ cm²/s]
     d_i: float = 2.0                 # 抑制剂的有效扩散系数 µm²/s (被卤化银吸附而变慢) [由官方 MTF 5–20 c/mm 高于 100% 的尺度估计]
 
@@ -75,10 +77,10 @@ def eq_diameter(c):
 Z_, W_ = np.polynomial.hermite_e.hermegauss(21); W_ = W_ / W_.sum()
 
 
-def developable(c, lam, sig_q=0.0):
+def developable(c, lam, sig_q=0.0, qe=QE):
     """平均每颗吸收 lam 个光子时, 可显影晶体所含银占该类总银的比例。
     两种散布都取对数正态: 晶体大小 (λ 正比于投影面积; 按体积加权) 与同尺寸晶体的感光效率 (sig_q, 自然对数)"""
-    s = R.SIG_D if c.t else .15; m = 2 * s * s if c.t else 4 * s * s; q = np.exp(m + np.hypot(2 * s, sig_q) * Z_); lam = np.asarray(lam, float); x = np.linspace(-12, 14, 1041); y = (W_ * gammainc(R_PHOTONS, QE * np.exp(x)[:, None] * q)).sum(1)
+    s = R.SIG_D if c.t else .15; m = 2 * s * s if c.t else 4 * s * s; q = np.exp(m + np.hypot(2 * s, sig_q) * Z_); lam = np.asarray(lam, float); x = np.linspace(-12, 14, 1041); y = (W_ * gammainc(R_PHOTONS, qe * np.exp(x)[:, None] * q)).sum(1)
     return np.interp(np.log(np.maximum(lam, 1e-12)), x, y)
 
 
@@ -90,6 +92,7 @@ class Film:
     absorbed: dict                                # 晶体名 → 每 lx·s 每颗吸收的光子数 (3200 K 中性曝光)
     sig_q: float = 0.0                            # 同尺寸晶体之间感光效率的对数标准差
     fog: float = 0.0                              # 灰雾比例
+    qe: float = QE                                # 吸收的光子里有效的比例
     load: tuple = (1.0, 1.0, 1.0)                 # 生成青 / 品 / 黄染料的成色剂的摩尔数相对样品 200 (按分子量 MW 折算) 的倍数
     gain: tuple = (1.0, 1.0, 1.0)                 # 每消耗 1 个 QDI 生成的染料 (青 / 品 / 黄): 2 当量成色剂 1, 4 当量 0.5, 再乘产率与吸光系数的误差
     dir: tuple = (1.0, 1.0, 1.0)                  # DIR 成色剂相对样品 200 的倍数 (青 / 品 / 黄层)
@@ -102,9 +105,13 @@ class Film:
         for l, _, g, k in self.couplers: q = (self.names.index(l), k); d[q] = d.get(q, 0.0) + g / MW * 1e3 * (1.0 if k == "S" else self.dir["CMY".index(k[0])] if k.endswith("+I") else self.load["CMY".index(k[0])])               # mmol/m²
         self.pairs = list(d); self.c0 = np.array([d[q] for q in self.pairs])
 
+    def pair_rates(self, k):
+        """每对 (层, 成色剂) 与氧化显影剂的反应速率 L/(mol·s)"""
+        return np.array([k.k_ils if q == "S" else k.k_c * (k.k_y if q[0] == "Y" else 1.0) for _, q in self.pairs])
+
     def silver(self, H):
         """H: dict 晶体名 → 曝光 (lx·s, 任意形状) → (…, 晶体类) 可显影的银 mmol/m²"""
-        return np.stack([c.ag / R.M_AG * 1e3 * (self.fog + (1 - self.fog) * developable(c, self.absorbed[c.name] * H[c.name], self.sig_q)) for _, c in self.classes], -1)
+        return np.stack([c.ag / R.M_AG * 1e3 * (self.fog + (1 - self.fog) * developable(c, self.absorbed[c.name] * H[c.name], self.sig_q, self.qe)) for _, c in self.classes], -1)
 
 
 _LIB = {}
@@ -134,19 +141,24 @@ def develop(film, S, k: Kinetics, p: Process = ECN2, steps=45, px_um=None):
     import ctypes as ct
     r = rates(k, p); f = S.dtype.type if S.dtype in (np.float32, np.float64) else np.float64; real = "float" if f is np.float32 else "double"; cr = ct.c_float if f is np.float32 else ct.c_double; shape = S.shape[:-1]; n = int(np.prod(shape)); hh, ww = shape if px_um else (1, n)
     h = film.h; nl, nc, npr = len(h), len(film.classes), len(film.pairs); g = 1 / ((h[1:] + h[:-1]) / 2); dt = p.seconds / steps; A, I, C, dye = (np.empty((m, n), f) for m in (nc, nl, npr, 3)); Sc = np.ascontiguousarray(np.moveaxis(S, -1, 0).reshape(nc, n), f); ptr = lambda a: a.ctypes.data_as(ct.c_void_p)
-    keep = [Sc] + [np.ascontiguousarray(a, t) for a, t in ((film.of, np.int32), (r.k_d * film.speed, f), ([q[0] for q in film.pairs], np.int32), ([-1 if q[1] == "S" else "CMY".index(q[1][0]) for q in film.pairs], np.int32), ([r.k_ils if q[1] == "S" else r.k_c for q in film.pairs], f),
+    keep = [Sc] + [np.ascontiguousarray(a, t) for a, t in ((film.of, np.int32), (r.k_d * film.speed, f), ([q[0] for q in film.pairs], np.int32), ([-1 if q[1] == "S" else "CMY".index(q[1][0]) for q in film.pairs], np.int32), (film.pair_rates(r), f),
                                                           ([q[1].endswith("+I") for q in film.pairs], np.int32), (film.c0, f), (h, f), (np.r_[0, g], f), (np.r_[g, 0], f), (film.gain, f), (np.cumsum(h) ** 2 / (2 * 200.0), f), (spread_kernel(2 * dt * r.d_i, px_um) if px_um else [1.0], f))]          # 显影剂渗到该层的时间 L²/2D
     s, of, kd, pl, pk, pkc, pi, c0, H, up, dn, gain, arrive, ker = keep
     _lib(real)(hh, ww, nl, nc, npr, steps, ptr(s), ptr(of), ptr(kd), ptr(pl), ptr(pk), ptr(pkc), ptr(pi), ptr(c0), ptr(H), ptr(up), ptr(dn), cr(p.sulfite * r.k_s), cr(r.d_q), cr(r.d_i), cr(r.i50), ptr(gain), ptr(arrive), cr(dt), len(ker) - 1, ptr(ker), ptr(A), ptr(I), ptr(C), ptr(dye))
     return dict(dye=dye.reshape((3,) + shape), silver=np.moveaxis(A.reshape((nc,) + shape), 0, -1), inhibitor=np.moveaxis(I.reshape((nl,) + shape), 0, -1), coupler=C.reshape((npr,) + shape))
 
 
-RATE_RATIO = {"CD-3": 1.0, "CD-4": 1.0}             # 还原速率相对 CD-3 (已含各自标准药液的浓度、pH、温度)。CD-4 的数由 CineStill 官方 C-41 曲线定 (tools/eval/t73/c41.py), 没有查到独立数据
-
-
 def rates(k: Kinetics, p: Process):
     """药液条件 → 实际速率。时间与亚硫酸盐浓度直接来自配方; 显影剂的活性只有一个比值"""
-    return replace(k, k_d=k.k_d * RATE_RATIO[p.agent])
+    return replace(k, k_d=k.k_d * p.rate)
+
+
+def cloud(film, k, p, out, f):
+    """染料云: 氧化显影剂在画面方向的扩散使染料像变糊, 传递函数 1 / (1 + (2πfL)²), L² = D_Q / (该层消耗氧化显影剂的速率)。
+    f: c/mm → (3 种染料, len(f)); 各层按生成的染料加权。out: develop() 的结果 (取平均)"""
+    q = film.pair_rates(k); c1 = out["coupler"].reshape(len(film.pairs), -1).mean(1); mid = (film.c0 + c1) / 2; K = np.full(len(film.h), p.sulfite * k.k_s); [K.__setitem__(i, K[i] + q[j] * mid[j] / film.h[i]) for j, (i, _) in enumerate(film.pairs)]
+    w = np.zeros((3, len(film.h))); [w.__setitem__(("CMY".index(a[0]), i), w["CMY".index(a[0]), i] + film.c0[j] - c1[j]) for j, (i, a) in enumerate(film.pairs) if a != "S"]
+    return (w / np.maximum(w.sum(1, keepdims=True), 1e-30)) @ (1 / (1 + (2 * np.pi * np.asarray(f, float)[None] / 1000) ** 2 * (k.d_q / K)[:, None]))
 
 
 def density(out):
