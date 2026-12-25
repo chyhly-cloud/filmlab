@@ -55,7 +55,7 @@ def bulbs(s, film, k, levels=(2,), verbose=True):
 
 def main(name, N):
     """5.11 以后的配方: store 里的 json"""
-    b = store.load(name); film, k = store.make(b); t = time.time(); s = O.solve(N, wl=I.WL, stack=b["stack"], absorber=b["absorber"], **b["info"].get("optics", {})); store.save_optics(name, s); print(f"== {name}, 每波长 {N} 光子, {time.time() - t:.0f} s, 光谱形状误差 {np.round(s['spectral_error'], 3)}"); print("实测 (T68) 返回 ÷ 直接 0.039 (0.034–0.046), 分布", MEASURED)
+    b = store.load(name); film, k = store.make(b); t = time.time(); s = O.solve(N, wl=I.WL, stack=b["stack"], absorber=b["absorber"], edge=b["info"].get("edge", 0.0), **b["info"].get("optics", {})); store.save_optics(name, s); print(f"== {name}, 每波长 {N} 光子, {time.time() - t:.0f} s, 光谱形状误差 {np.round(s['spectral_error'], 3)}"); print("实测 (T68) 返回 ÷ 直接 0.039 (0.034–0.046), 分布", MEASURED)
     for T in (3200, 2830): q, d = summary(s, T); print(f"   {T} K 返回 ÷ 直接", {a: round(x, 4) for a, x in q.items()}, "快青分布", d.round(3).tolist())
     q = summary(s, 3200)[0]["快青"]; print("O2 快青 3200 K %.4f (0.027–0.055)" % q, "通过" if .027 <= q <= .055 else "不通过")
     for lv in ((2,), (3,)): print("  中档三帧 (留出)" if lv == (2,) else "  亮档三帧 (只报告)"); o, _, _ = bulbs(s, film, k, lv); print("  O3 平均 %.2f 档 (≤ 0.50)" % o, "通过" if o <= .5 else "不通过") if lv == (2,) else None

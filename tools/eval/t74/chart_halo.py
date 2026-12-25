@@ -51,48 +51,72 @@ def spread(x, P, K):
     nx, ny = P[:, 0].max() + 1, P[:, 1].max() + 1; G = np.zeros((ny, nx, 3)); G[P[:, 1], P[:, 0]] = x; o = np.stack([fftconvolve(G[..., c], K)[ny - 1:2 * ny - 1, nx - 1:2 * nx - 1] for c in range(3)], -1); return o[P[:, 1], P[:, 0]]
 
 
-# ---------------------------------------------------------------- 反解
+# ---------------------------------------------------------------- 反解 (第 7 节修订后的量法)
 def basis(y, order=4):
     z = (y - y.mean(0)) / y.std(0); return np.stack([z[:, 0] ** i * z[:, 1] ** j * z[:, 2] ** k for i in range(order + 1) for j in range(order + 1 - i) for k in range(order + 1 - i - j)], 1)
 
 
-def residual(p, x, hx, gx, D, w, order, keep=None):
-    E = x + hx * p[:3] + gx * p[3] + x.mean(0) * p[4]; B = basis(np.log10(np.maximum(E, 1e-6)), order); k = slice(None) if keep is None else keep; q, _ = np.linalg.qr(B[k]); Y = D[:, k].transpose(1, 0, 2).reshape(q.shape[0], -1); r = Y - q @ (q.T @ Y); return (r.reshape(q.shape[0], -1, 3) * w).ravel()
+def field(P, n): u = P / P.max(0) * 2 - 1; return np.stack([u[:, 0] ** i * u[:, 1] ** j for i in range(n + 1) for j in range(n + 1 - i) if i + j > 0], 1)
 
 
-def solve(x, P, D, pitch=.75, shares=H68, order=4, keep=None, flip=(0, 0), p0=None):
-    """D (帧, 格, 3) → (ε_R, ε_G, ε_B, A, U), 残差 RMS (每通道, D)"""
-    h, g = kernels(pitch, shares, P[:, 0].max() + 1, P[:, 1].max() + 1)
-    if flip != (0, 0): Q = P.copy(); Q[:, 0] = P[:, 0].max() - P[:, 0] if flip[0] else P[:, 0]; Q[:, 1] = P[:, 1].max() - P[:, 1] if flip[1] else P[:, 1]; idx = {tuple(a): i for i, a in enumerate(P)}; s = np.array([idx[tuple(a)] for a in Q]); hx, gx = spread(x, P, h)[s], spread(x, P, g)[s]
-    else: hx, gx = spread(x, P, h), spread(x, P, g)
-    w = np.ones(3); lo = [-.2, -.2, -.2, 0, 0]; hi = [.6, .6, .6, .02, .1]
-    for _ in range(3): s = least_squares(residual, [.02, .01, .01, 1e-3, 5e-3] if p0 is None else p0, args=(x, hx, gx, D, w, order, keep), bounds=(lo, hi), x_scale=[.02, .02, .02, .002, .01], diff_step=1e-3); r = s.fun.reshape(-1, 3) / w; rms = r.std(0); w = 1 / rms; p0 = np.clip(s.x, np.array(lo) + 1e-6, np.array(hi) - 1e-6)
-    return s.x, rms
+def targets(P): return np.where((P[:, 0] > 0) & (P[:, 0] < 38) & (P[:, 1] > 0) & (P[:, 1] < 28) & ~((P[:, 0] == 19) & (P[:, 1] == 16)))[0]
+
+
+def solve(x, P, D, pitch=.75, shares=H68, order=4, keep=None, flip=(0, 0), p0=None, iters=6, halo_x=None):
+    """D (帧, 格, 3) → (ε_R, ε_G, ε_B, A, U, 照度场 14 项), 稳健残差 (3,)。halo_x: 产生光晕的曝光 (默认同 x)"""
+    h, g = kernels(pitch, shares, P[:, 0].max() + 1, P[:, 1].max() + 1); hx, gx = spread(x if halo_x is None else halo_x, P, h), spread(x, P, g); m = x.mean(0); T = targets(P) if keep is None else keep
+    if flip != (0, 0): Q = P.copy(); Q[:, 0] = P[:, 0].max() - P[:, 0] if flip[0] else P[:, 0]; Q[:, 1] = P[:, 1].max() - P[:, 1] if flip[1] else P[:, 1]; idx = {tuple(a): i for i, a in enumerate(P)}; s = np.array([idx[tuple(a)] for a in Q]); hx, gx = hx[s], gx[s]
+    V, C, Y = field(P, 4)[T], field(P, 2)[T], D[:, T].transpose(1, 0, 2); nf = V.shape[1]; w = np.ones((len(T), D.shape[0], 1)); sg = np.full(3, .01); x, hx, gx = x[T], hx[T], gx[T]
+
+    def res(p, full=False):
+        E = x + hx * p[:3] + gx * p[3] + m * p[4]; B = np.c_[basis(np.log10(np.maximum(E, 1e-6)) + (V @ p[5:])[:, None], order), C]; r = np.empty_like(Y)
+        for f in range(Y.shape[1]): q, _ = np.linalg.qr(B * w[:, f]); y = Y[:, f] * w[:, f]; r[:, f] = y - q @ (q.T @ y)
+        return r / np.maximum(w, 1e-9) if full else (r / sg).ravel()
+    lo, hi = np.r_[[-.2] * 3, 0, 0, [-.5] * nf], np.r_[[.6] * 3, .02, .1, [.5] * nf]; p = np.r_[.02, .01, .01, 1e-3, 5e-3, np.zeros(nf)] if p0 is None else np.clip(p0, lo + 1e-7, hi - 1e-7)
+    for _ in range(iters):
+        p = least_squares(res, p, bounds=(lo, hi), x_scale=np.r_[.02, .02, .02, .002, .01, [.05] * nf], diff_step=1e-3, max_nfev=12).x; r = res(p, True); sg = 1.4826 * np.median(np.abs(r), (0, 1)); w = (1 / np.sqrt(1 + ((r / (2 * sg)) ** 2).mean(-1, keepdims=True))) ** .5; p = np.clip(p, lo + 1e-7, hi - 1e-7)
+    return p, sg
 
 
 def blocks(P, rng):
-    b = P[:, 0] // 7 + 10 * (P[:, 1] // 6); u = np.unique(b); return np.concatenate([np.where(b == q)[0] for q in rng.choice(u, len(u))])
+    T = targets(P); b = P[T, 0] // 7 + 10 * (P[T, 1] // 6); u = np.unique(b); return np.concatenate([T[b == q] for q in rng.choice(u, len(u))])
+
+
+def quality(x, P, d):
+    """ε = 0 时一帧的稳健残差: 只用来挑方向对的那份提取"""
+    T = targets(P); B = np.c_[basis(np.log10(x[T] + x.mean(0) * .004)), field(P, 4)[T]]; w = np.ones((len(T), 1))
+    for _ in range(8): q, _ = np.linalg.qr(B * w); r = d[T] - (q @ (q.T @ (d[T] * w))) / w; s = 1.4826 * np.median(np.abs(r), 0); w = (1 / np.sqrt(1 + ((r / (2 * s)) ** 2).mean(1, keepdims=True))) ** .5
+    return s
 
 
 def load(root, film):
-    f, light = FILES[film]; root = Path(root); names, R = cgats(root / "data/charts/HR-1_i1Pro3_M0.cgats.txt"); z = np.load(root / f"data/film_patches/{f}.npz"); L = cgats(root / "data/illuminants" / ("GE_tungsten_2580K.cgats.txt" if light == "A" else "Yujiled_D50_LED.cgats.txt"))[1][0]; at = {n: i for i, n in enumerate(names)}; n = [str(a) for a in z["names"]]; R = R[[at[a] for a in n]]; return np.array([xy(a) for a in n]), R / (100 if R.max() > 2 else 1), L, z["D"].astype(float), [str(a) for a in z["frames"]]
+    """→ 格坐标, 反射率, 灯光谱, 密度 (帧, 格, 3), 帧名; 每帧取残差小的那份提取, 都 > 0.025 D 的帧去掉"""
+    f, light = FILES[film]; root = Path(root); names, R = cgats(root / "data/charts/HR-1_i1Pro3_M0.cgats.txt"); L = cgats(root / "data/illuminants" / ("GE_tungsten_2580K.cgats.txt" if light == "A" else "Yujiled_D50_LED.cgats.txt"))[1][0]; at = {n: i for i, n in enumerate(names)}; P = np.array([xy(a) for a in names]); x = exposure(R, L, sensitivity(film.replace(" LED", ""))); best = {}
+    for suf in ("", "_00", "_10"):
+        q = root / f"data/film_patches/{f}{suf}.npz"
+        if not q.exists(): continue
+        z = np.load(q); o = np.argsort([at[str(a)] for a in z["names"]])
+        for n, d in zip(z["frames"], z["D"]):
+            d = d.astype(float)[o]; s = float(quality(x, P, d).max())
+            if s < best.get(str(n), (9,))[0]: best[str(n)] = (s, d, suf)
+    use = [n for n in best if best[n][0] <= .025]; print(f"   {film}: 用", {n.split("_")[-1][:-4] + best[n][2]: round(best[n][0], 4) for n in use}, "不用", {n.split("_")[-1][:-4]: round(best[n][0], 3) for n in best if n not in use}, flush=True); return P, R, L, np.array([best[n][1] for n in use]), use
 
 
 def synthetic(R, L, P, eps, rng, film="800T", shift=4.0, glare=(1.3e-3, 4e-3), noise=.02, frames=5):
     """合成底片: 感光度整体移 shift nm (反解时不知道), 曲线与层间效应取一个简单的 S 形 + 抑制矩阵"""
-    S = sensitivity(film); S = np.stack([np.interp(W - shift, W, S[:, i]) for i in range(3)], 1); x = exposure(R, L, S); h, g = kernels(.75, H68, 39, 29); E = x + spread(x, P, h) * np.array([eps, eps * .15, 0]) + spread(x, P, g) * glare[0] + x.mean(0) * glare[1]; out = []
-    for k in range(frames): u = np.log10(E) + .3 * (k - 1); d = 2.2 / (1 + np.exp(-(u + .55) / .42)); d = d - .10 * (d.sum(1, keepdims=True) - d); out.append(np.stack([d[:, 0] + .06 * d[:, 1], d[:, 1] + .12 * d[:, 0] + .05 * d[:, 2], d[:, 2] + .15 * d[:, 1]], 1) + rng.normal(0, noise, d.shape))
-    return np.array(out)
+    S = sensitivity(film); S = np.stack([np.interp(W - shift, W, S[:, i]) for i in range(3)], 1); x = exposure(R, L, S); h, g = kernels(.75, H68, 39, 29); u = P / P.max(0) - .5; V = -.35 * (u ** 2).sum(1, keepdims=True) + .06 * u[:, :1]; E = x + spread(x, P, h) * np.array([eps, eps * .15, 0]) + spread(x, P, g) * glare[0] + x.mean(0) * glare[1]; out = []
+    for k in range(frames): u = np.log10(E) + V + .3 * (k - 1); d = 2.2 / (1 + np.exp(-(u + .55) / .42)); d = d - .10 * (d.sum(1, keepdims=True) - d); out.append(np.stack([d[:, 0] + .06 * d[:, 1], d[:, 1] + .12 * d[:, 0] + .05 * d[:, 2], d[:, 2] + .15 * d[:, 1]], 1) + rng.normal(0, noise, d.shape))
+    out = np.array(out); bad = rng.choice(len(P), len(P) // 100, replace=False); out[:, bad] += rng.normal(0, .15, (1, len(bad), 3)); return out
 
 
 def main(root, what):
-    P, R, L, D, fr = load(root, "800T"); rng = np.random.default_rng(0); x = exposure(R, L, sensitivity("800T")); f = lambda p: "ε R %.4f G %.4f B %.4f | A %.4f U %.4f" % tuple(p)
+    P, R, L, D, fr = load(root, "800T"); rng = np.random.default_rng(0); x = exposure(R, L, sensitivity("800T")); f = lambda p: "ε R %.4f G %.4f B %.4f | A %.4f U %.4f" % tuple(p[:5])
     h, g = kernels(); print("光晕权重: 总和 %.3f, 本格 %.3f, 四邻 %.3f, 四角 %.3f" % (h.sum(), h[28, 38], h[28, [37, 39]].sum() + h[[27, 29], 38].sum(), h[np.ix_([27, 29], [37, 39])].sum()), "格数", len(P), "曝光范围 (红)", np.round(np.percentile(x[:, 0], [1, 50, 99]), 3).tolist())
     if what == "check":
         for eps in (0, .039, .094): s, rms = solve(x, P, synthetic(R, L, P, eps, rng)); ok = abs(s[0] - eps) <= max(.25 * eps, .008); print("V0 合成 ε_R =", eps, "→", f(s), "残差", rms.round(3).tolist(), "通过" if ok else "不通过", flush=True)
         return
-    for film in ("Portra 400", "Gold 200", "UltraMax 400", "50D", "400D", "800T LED", "800T"):
-        P, R, L, D, fr = load(root, film); st = film.replace(" LED", ""); x = exposure(R, L, sensitivity(st)); s, rms = solve(x, P, D); b = np.array([solve(x, P, D, keep=blocks(P, np.random.default_rng(i)), p0=np.clip(s, [-.19, -.19, -.19, 1e-6, 1e-6], [.59, .59, .59, .019, .099]))[0] for i in range(40)]); print(f"== {film} ({len(D)} 帧):", f(s), "| ε_R 95%% [%.4f, %.4f]" % tuple(np.percentile(b[:, 0], [2.5, 97.5])), "残差", rms.round(3).tolist(), flush=True)
+    for film in ("Portra 400", "Gold 200", "UltraMax 400", "50D", "400D", "800T"):
+        P, R, L, D, fr = load(root, film); x = exposure(R, L, sensitivity(film)); s, rms = solve(x, P, D); b = np.array([solve(x, P, D, keep=blocks(P, np.random.default_rng(i)), p0=s, iters=2)[0] for i in range(40)]); print(f"== {film} ({len(D)} 帧):", f(s), "| ε_R 95%% [%.4f, %.4f]" % tuple(np.percentile(b[:, 0], [2.5, 97.5])), "残差", rms.round(3).tolist(), flush=True)
         if film != "800T": continue
         for n, d in zip(fr, D): print("  V3", n, f(solve(x, P, d[None])[0]))
         for fl in ((1, 0), (0, 1), (1, 1)): print("  V2 翻转", fl, f(solve(x, P, D, flip=fl)[0]))
