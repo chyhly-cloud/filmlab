@@ -99,6 +99,19 @@ def quality(rgb, real, m, B=64):
     return float(np.median(c)) if len(c) >= 10 else 0.0
 
 
+def valid(rgb, real, m, B=48, st=8, edge=.05, share=.04, cmin=.6):
+    """有效区: 每个像素看最近的"有边缘的块" (B px, 强边占比 ≥ share), 该块零位移相关 ≥ cmin 才算对准。没有对准的地方 (视差、遮挡、画外) 不参与比较。
+    强边 = log 亮度 (σ 1.5 px) 梯度 > edge; 只看几何, 不比较影调与颜色。"""
+    import colour
+    from scipy.ndimage import distance_transform_edt, uniform_filter
+    lum = lambda a: a @ [.2126, .7152, .0722]; y, ys = lum(rgb), lum(colour.models.eotf_sRGB(real)); y = y / np.percentile(y, 97); a = sample(ys / np.percentile(ys, 97), m); ok = np.isfinite(a); a = np.where(ok, a, 0)
+    inner = distance_transform_edt(ok) > 4; g = lambda v: np.hypot(*np.gradient(gaussian_filter(np.log(np.maximum(v, 0) + .02), 1.5))); ga, gb = g(a) * inner, g(y) * inner; f = lambda v: uniform_filter(v, B, mode="constant")
+    n = lambda q: q / (gaussian_filter(q, 24) + .01); u, v = n(ga), n(gb); mu, mv = f(u), f(v); c = (f(u * v) - mu * mv) / np.sqrt(np.maximum(f(u * u) - mu ** 2, 1e-9) * np.maximum(f(v * v) - mv ** 2, 1e-9))
+    tex = f(((ga > edge) | (gb > edge)).astype(float)) >= share; tex &= f(inner.astype(float)) > .6; s = np.zeros_like(tex); s[B // 2::st, B // 2::st] = True; tex &= s
+    if tex.sum() < 10: return ok
+    i = distance_transform_edt(~tex, return_distances=False, return_indices=True); return (c >= cmin)[i[0], i[1]] & inner
+
+
 def job(sid):
     import oracle_timing as ot
     from skimage.measure import ransac
@@ -110,7 +123,8 @@ def job(sid):
             if mod is not None and inl.sum() >= 12: init[n] = mod.params
     c = {n: dense(rgb, real, h) for n, h in init.items()}; Q = {n: quality(rgb, real, v[0]) if v[2] > .5 else 0.0 for n, v in c.items()}; b = max(Q, key=Q.get); m, _, J, log = c[b]; m0 = c["单应"][1]
     n, ((a, e), (u, d)) = sift_check(H, (m0, m), M); ok = u <= 1.0 and (d < e or d <= 2.5) and J > .5
-    np.savez_compressed(f"{ot.GEO}/dense_{sid}.npz", map=m if ok else m0, ok=ok, m=m, m0=m0); return f"{sid:9s} SIFT {n:4d} 对: 中位 / 90% (px) 单应 {a:5.2f} / {e:5.2f} → {u:5.2f} / {d:5.2f} | 雅可比最小 {J:.2f} | {'通过' if ok else '保留单应'} | 初值 {b} {({k: round(v, 3) for k, v in Q.items()})}"
+    ok = ok or (u < a and d < e and J > .5); w = valid(rgb, real, m if ok else m0); inside = np.isfinite(sample(real[..., 1], m if ok else m0))
+    np.savez_compressed(f"{ot.GEO}/dense_{sid}.npz", map=m if ok else m0, ok=ok, m=m, m0=m0, valid=w); return f"{sid:9s} SIFT {n:4d} 对: 中位 / 90% (px) 单应 {a:5.2f} / {e:5.2f} → {u:5.2f} / {d:5.2f} | 雅可比最小 {J:.2f} | {'达标' if u <= 1.0 and (d < e or d <= 2.5) else '优于单应' if ok else '保留单应'} | 有效 {w.sum() / inside.sum():.0%} | 初值 {b} {({k: round(v, 3) for k, v in Q.items()})}"
 
 
 def dense_none(rgb, H):
@@ -123,7 +137,7 @@ def apply(src, dst):
     for f in sorted(glob.glob(f"{src}/*.npz")):
         sid = os.path.basename(f).split("_")[0]; g = f"{ot.GEO}/dense_{sid}.npz"
         if not os.path.exists(g): print("没有位移场, 跳过", sid); continue
-        z = dict(np.load(f)); _, real, _ = pair(sid); z["real"] = sample(colour.models.eotf_sRGB(real), np.load(g)["map"]).astype(np.float32); np.savez_compressed(f"{dst}/{os.path.basename(f)}", **z); print("已换", sid, flush=True)
+        z = dict(np.load(f)); _, real, _ = pair(sid); G = np.load(g); z["real"] = np.where(G["valid"][..., None], sample(colour.models.eotf_sRGB(real), G["map"]), np.nan).astype(np.float32); np.savez_compressed(f"{dst}/{os.path.basename(f)}", **z); print("已换", sid, flush=True)
 
 
 if __name__ == "__main__":
