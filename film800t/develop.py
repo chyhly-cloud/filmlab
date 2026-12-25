@@ -57,25 +57,29 @@ C41 = Process("C-41", "CD-4", 4.75 / 292.36, 4.25 / 126.04, 1.3 / 102.89, 10.05,
 
 @dataclass(frozen=True)
 class Kinetics:
-    """四个动力学常数 (只用官方 ECN-2 特性曲线定), 其余为文献值"""
-    k_d: float = .012                # 可显影晶体的还原速率 1/s (ECN-2 条件)
+    """k_d、i50、k_s 由官方 ECN-2 特性曲线与专利的层间效应定, 其余为文献值"""
+    k_d: float = .012                # 可显影晶体的还原速率 1/s (ECN-2 条件, 体积等于直径 1 µm 的球的晶体; 其他尺寸 ∝ 1 / 直径 [A])
     i50: float = 1e-3                # 抑制剂使速率减半的浓度 mol/L
     k_s: float = 2e3                 # 亚硫酸盐消耗 QDI 的速率常数 L/(mol·s)
-    y: float = 1.0                   # 每摩尔成色剂 (平均) 给出的染料摩尔数 × 当量修正
     k_c: float = 1.0e3               # 成色剂分散体与氧化显影剂 L/(mol·s) [P, US 6,015,657 表 IV: 220–6500; US 5,104,776: 1390]
     k_ils: float = 1.0e4             # 隔层清除剂, 比成色剂快约 10 倍 [A]
     d_q: float = 200.0               # QDI 在湿明胶里的扩散系数 µm²/s [L, 小分子 1–3 ×10⁻⁶ cm²/s]
     d_i: float = 2.0                 # 抑制剂的有效扩散系数 µm²/s (被卤化银吸附而变慢) [由官方 MTF 5–20 c/mm 高于 100% 的尺度估计]
 
 
-def number_area(c, sig=R.SIG_D, nq=9):
-    """直径分布的求积: (数目权重, 面积 ÷ 平均面积, 体积权重)"""
-    x, w = np.polynomial.hermite_e.hermegauss(nq); w = w / w.sum(); s = sig if c.t else .15; a = np.exp(2 * s * x - 2 * s ** 2); v = a if c.t else a ** 1.5; return w, a, w * v / (w * v).sum()
+def eq_diameter(c):
+    """同体积球的直径 (µm)"""
+    return c.D if not c.t else (6 / np.pi * c.t * np.pi / 4 * c.D ** 2) ** (1 / 3)
 
 
-def developable(c, lam):
-    """平均每颗吸收 lam 个光子时, 可显影晶体所含银占该类总银的比例"""
-    _, a, wv = number_area(c); return sum(q * gammainc(R_PHOTONS, QE * np.asarray(lam) * b) for q, b in zip(wv, a))
+Z_, W_ = np.polynomial.hermite_e.hermegauss(21); W_ = W_ / W_.sum()
+
+
+def developable(c, lam, sig_q=0.0):
+    """平均每颗吸收 lam 个光子时, 可显影晶体所含银占该类总银的比例。
+    两种散布都取对数正态: 晶体大小 (λ 正比于投影面积; 按体积加权) 与同尺寸晶体的感光效率 (sig_q, 自然对数)"""
+    s = R.SIG_D if c.t else .15; m = 2 * s * s if c.t else 4 * s * s; q = np.exp(m + np.hypot(2 * s, sig_q) * Z_); lam = np.asarray(lam, float); x = np.linspace(-12, 14, 1041); y = (W_ * gammainc(R_PHOTONS, QE * np.exp(x)[:, None] * q)).sum(1)
+    return np.interp(np.log(np.maximum(lam, 1e-12)), x, y)
 
 
 @dataclass
@@ -84,20 +88,23 @@ class Film:
     layers: tuple
     couplers: tuple
     absorbed: dict                                # 晶体名 → 每 lx·s 每颗吸收的光子数 (3200 K 中性曝光)
-    fog: dict = field(default_factory=dict)       # 晶体名 → 灰雾比例
+    sig_q: float = 0.0                            # 同尺寸晶体之间感光效率的对数标准差
+    fog: float = 0.0                              # 灰雾比例
+    load: tuple = (1.0, 1.0, 1.0)                 # 生成青 / 品 / 黄染料的成色剂的摩尔数相对样品 200 (按分子量 MW 折算) 的倍数
+    gain: tuple = (1.0, 1.0, 1.0)                 # 每消耗 1 个 QDI 生成的染料 (青 / 品 / 黄): 2 当量成色剂 1, 4 当量 0.5, 再乘产率与吸光系数的误差
+    dir: tuple = (1.0, 1.0, 1.0)                  # DIR 成色剂相对样品 200 的倍数 (青 / 品 / 黄层)
 
     def __post_init__(self):
         self.names = [l.name for l in self.layers]; self.h = np.array([l.um for l in self.layers]) * SWELL
-        kinds = ("C", "M", "Y", "C+I", "M+I", "Y+I", "S"); self.kinds = kinds; self.c0 = np.zeros((len(kinds), len(self.layers)))
-        for l, _, g, k in self.couplers: self.c0[kinds.index(k), self.names.index(l)] += g / MW * 1e3      # mmol/m²
+        self.classes = [(i, c) for i, l in enumerate(self.layers) for c in l.crystals if c.record]; self.of = np.array([i for i, _ in self.classes]); self.to_layer = np.zeros((len(self.classes), len(self.layers)))
+        self.to_layer[np.arange(len(self.classes)), self.of] = 1.0; self.speed = np.array([1.0 / eq_diameter(c) for _, c in self.classes])                   # 还原速率 ∝ 1 / 直径
+        d = {}
+        for l, _, g, k in self.couplers: q = (self.names.index(l), k); d[q] = d.get(q, 0.0) + g / MW * 1e3 * (1.0 if k == "S" else self.dir["CMY".index(k[0])] if k.endswith("+I") else self.load["CMY".index(k[0])])               # mmol/m²
+        self.pairs = list(d); self.c0 = np.array([d[q] for q in self.pairs])
 
     def silver(self, H):
-        """H: dict 晶体名 → 曝光 (lx·s, 任意形状) → (…, 层) 可显影的银 mmol/m²"""
-        shape = np.shape(next(iter(H.values()))); S = np.zeros(shape + (len(self.layers),))
-        for i, l in enumerate(self.layers):
-            for c in l.crystals:
-                if c.record: f = self.fog.get(c.name, 0.0); S[..., i] += c.ag / R.M_AG * 1e3 * (1 - (1 - f) * (1 - developable(c, self.absorbed[c.name] * H[c.name])))
-        return S
+        """H: dict 晶体名 → 曝光 (lx·s, 任意形状) → (…, 晶体类) 可显影的银 mmol/m²"""
+        return np.stack([c.ag / R.M_AG * 1e3 * (self.fog + (1 - self.fog) * developable(c, self.absorbed[c.name] * H[c.name], self.sig_q)) for _, c in self.classes], -1)
 
 
 def solve_tri(a, b, c, d):
@@ -109,24 +116,25 @@ def solve_tri(a, b, c, d):
 
 
 def develop(film, S, k: Kinetics, p: Process = ECN2, steps=45, lateral=None):
-    """S: (…, 层) 可显影的银 mmol/m² → dict(dye (…, 3 种染料 C M Y, 层) mmol/m², silver 已显影的银, inhibitor)。
-    lateral: 每一步对抑制剂场做横向扩散的函数 (场, 秒) → 场; 整图时用。"""
-    r = rates(k, p); dt = p.seconds / steps; h = film.h; nl = len(h); shape = S.shape[:-1]; f = np.float32 if S.dtype == np.float32 else np.float64
-    A = np.zeros_like(S); I = np.zeros_like(S); C = np.broadcast_to(film.c0[(slice(None),) + (None,) * len(shape)], (len(film.kinds),) + S.shape).astype(f).copy(); dye = np.zeros((3,) + S.shape, f)
-    g = 1 / ((h[1:] + h[:-1]) / 2); up = np.r_[0, g]; dn = np.r_[g, 0]                                   # 相邻层中心的距离 → 扩散导率 (1/µm)
-    kc = np.array([r.k_c] * 6 + [r.k_ils]); hs = p.sulfite * r.k_s; t = 0.0
+    """S: (…, 晶体类) 可显影的银 mmol/m² → dict(dye (3 种染料 C M Y, …) mmol/m², silver 已显影的银 (…, 类), inhibitor (…, 层), coupler (对, …))。
+    lateral: 对抑制剂场做横向扩散的函数 (场, σ² µm²) → 场; 整图时用。"""
+    r = rates(k, p); dt = p.seconds / steps; h = film.h; nl = len(h); f = S.dtype; shape = S.shape[:-1]; one = np.ones(shape + (nl,), f); M = film.to_layer.astype(f)
+    A = np.zeros_like(S); I = np.zeros(shape + (nl,), f); dye = np.zeros((3,) + shape, f); C = [np.full(shape, c, f) for c in film.c0]; g = 1 / ((h[1:] + h[:-1]) / 2); up = np.r_[0, g].astype(f); dn = np.r_[g, 0].astype(f)
+    kd = (r.k_d * film.speed).astype(f); hs = p.sulfite * r.k_s; t = 0.0; hf = h.astype(f); arrive = np.cumsum(h) ** 2 / (2 * 200.0)
+    b = (1 + dt * r.d_i * (up + dn + np.r_[2 / h[0], np.zeros(nl - 1)]) / h).astype(f); ai, ci = (-dt * r.d_i * up / np.r_[1, h[:-1]]).astype(f), (-dt * r.d_i * dn / np.r_[h[1:], 1]).astype(f)
     for _ in range(steps):
-        t += dt; wet = np.clip((t - dt / 2 - np.cumsum(h) ** 2 / (2 * 200.0)) / dt + .5, 0, 1)               # 显影剂渗到该层的时间 L²/2D
-        rate = r.k_d * (S - A) * wet / (1 + I / h / r.i50); dA = np.minimum(rate * dt, S - A); A += dA; src = dA / dt / 2
-        K = (kc[(slice(None),) + (None,) * S.ndim] * C / h).sum(0) + hs                                     # 1/s
-        Q = solve_tri(-r.d_q * up * np.ones_like(S), r.d_q * (up + dn) + K * h, -r.d_q * dn * np.ones_like(S), src)            # mol/L·(1e0): 源 mmol/m²/s ÷ (µm/s) = mol/L
-        use = C * (1 - np.exp(-kc[(slice(None),) + (None,) * S.ndim] * Q * dt)); C -= use
-        for j, q in enumerate(film.kinds):
-            if q != "S": dye[("C", "M", "Y").index(q[0])] += r.y * use[j]
-            if q.endswith("+I"): I = I + use[j]
-        b = 1 + dt * r.d_i * (up + dn + np.r_[2 / h[0], np.zeros(nl - 1)]) / h; I = solve_tri(-dt * r.d_i * up / np.r_[1, h[:-1]] * np.ones_like(S), np.broadcast_to(b, S.shape), -dt * r.d_i * dn / np.r_[h[1:], 1] * np.ones_like(S), I)
-        if lateral is not None: I = lateral(I, dt * r.d_i)
-    return dict(dye=dye, silver=A, inhibitor=I, coupler=C)
+        t += dt; wet = np.clip((t - dt / 2 - arrive) / dt + .5, 0, 1).astype(f)                             # 显影剂渗到该层的时间 L²/2D
+        g_i = (wet / (1 + I / hf / f.type(r.i50)))[..., film.of]; dA = (S - A) * (1 - np.exp(-kd * dt * g_i)); A += dA; src = (dA @ M) / f.type(2 * dt)
+        K = one * f.type(hs)
+        for (i, q), c in zip(film.pairs, C): K[..., i] += f.type((r.k_ils if q == "S" else r.k_c) / h[i]) * c                                   # 1/s
+        Q = solve_tri(-f.type(r.d_q) * up * one, f.type(r.d_q) * (up + dn) + K * hf, -f.type(r.d_q) * dn * one, src)                             # 源 mmol/m²/s ÷ (µm/s) = mol/L
+        for j, (i, q) in enumerate(film.pairs):
+            use = C[j] * (1 - np.exp(-f.type((r.k_ils if q == "S" else r.k_c) * dt) * Q[..., i])); C[j] = C[j] - use
+            if q != "S": m = "CMY".index(q[0]); dye[m] += f.type(film.gain[m]) * use         # 1 个 QDI (= 2 个银) → 1 个染料 (2 当量成色剂)
+            if q.endswith("+I"): I[..., i] += use
+        I = solve_tri(ai * one, b * one, ci * one, I)
+        if lateral is not None: I = lateral(I, 2 * dt * r.d_i)
+    return dict(dye=dye, silver=A, inhibitor=I, coupler=np.stack(C))
 
 
 def rates(k: Kinetics, p: Process):
@@ -138,5 +146,5 @@ PROCESS_FACTORS = {}
 
 
 def density(out):
-    """染料 mmol/m² → 峰值密度 (C, M, Y): ε [L/(mol·cm)] × c [mmol/m² = 1e-7 mol/cm²·…]"""
-    n = out["dye"].sum(-1); return np.stack([n[i] * 1e-3 * 1e-4 * 1e3 * EPS[q] for i, q in enumerate("CMY")], -1)
+    """染料 mmol/m² → 峰值密度 (…, C M Y): 1 mmol/m² = 1e-7 mol/cm², D = ε·c·l = ε × 1e-4 × (mmol/m²)"""
+    return np.stack([out["dye"][i] * 1e-4 * EPS[q] for i, q in enumerate("CMY")], -1)

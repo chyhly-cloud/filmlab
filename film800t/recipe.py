@@ -59,6 +59,21 @@ STACK = (                                        # 自上而下 [P]
 )
 
 
+SUBMICRON = {"慢青": ("R", (.45, .225), .024), "慢品": ("G", (.275, .1375), .03), "慢黄": ("B", (.35, .175), .04)}          # 5219 的亚微米晶体: 该层最小晶体直径的 1/2、1/4 [O 只说存在; 尺寸规则 A], 三维
+
+
+def stack_5219(silver, fast=(1.0, 1.0, 1.0)):
+    """样品 200 + 亚微米慢晶体 (silver: dict 层名 → 两种的银 g/m²), 三个快层的晶体直径 × fast (R G B)。数值由官方 ECN-2 特性曲线反推 (identify.py)"""
+    from dataclasses import replace
+    out = []
+    for l in STACK:
+        c = l.crystals
+        if l.name in SUBMICRON: q, d, i = SUBMICRON[l.name]; c = c + tuple(Crystal(f"亚微米{q}{k + 1}", q, d[k], 0, float(silver[l.name][k]), i) for k in range(2))
+        if l.name.startswith("快"): c = tuple(replace(x, D=x.D * fast["RGB".index(x.record)]) for x in c)
+        out.append(replace(l, crystals=c))
+    return tuple(out)
+
+
 def n_gel(lam):
     """干明胶 [L]: 589 nm 处 1.54, 弱色散"""
     return 1.5245 + .0053 / lam ** 2
