@@ -379,8 +379,9 @@ def return_gain(stock: Stock, v, light=None):
 
 
 def bounce_retention(stock: Stock, v):
-    """每层波段内, 光再往返一次穿透整个乳剂后保留的比例 (多次反射用)。"""
-    T_down, _, _ = emulsion_stack(stock, v.layer_absorbance, v.yellow_filter)
+    """每层波段内, 光再往返一次穿透整个乳剂后保留的比例 (多次反射用)。
+    v.bounce_turbidity = 0 (T68): 散射只改变方向, 不算损失, 只计吸收 (800T 红层 0.094 → 0.341)。"""
+    T_down, _, _ = emulsion_stack(stock, v.layer_absorbance, v.yellow_filter, turbidity=v.bounce_turbidity)
     S = 10.0 ** stock.log_sensitivity
     return tuple(float((T_down ** 2 * S[:, c]).sum() / S[:, c].sum()) for c in range(3))
 

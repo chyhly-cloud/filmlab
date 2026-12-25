@@ -27,6 +27,7 @@ class Variation:
     yellow_filter: float = 1.5             # 黄滤光层在蓝光波段的密度
     diffuse_fraction: float = 0.6          # 穿过乳剂后被散射为漫射光的比例
     forward: float = 1.5                   # 漫射光的前向程度 (cos^m)
+    bounce_turbidity: float | None = None  # 多次往返时每层计作损失的散射密度; None = film.TURBIDITY (原设定), 0 = 只计吸收 (T68)
     dye_shift_nm: float = 11.0             # 青色染料遇到非设计显影剂的峰平移 (US 5,183,729 实测 7–15 nm)
     dye_shift_other_nm: float = 6.0        # 品红 / 黄的峰平移 (无公开数据, 估计范围)
     dye_broaden: float = 1.0               # 带宽: 实测基本不变

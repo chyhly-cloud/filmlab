@@ -44,6 +44,9 @@ CAMERA_GLARE_T41 = {"eta": 0.01, "r0_um": 200.0, "beta": 1.5}
 # T26/T30 散射光到达片基时的角分布指数 cos^m 的校正值 (仅 "halo_forward" 时使用, 覆盖 Variation.forward;
 # None = 不改)。4.0 由真实 800T 减带 remjet 对照的光晕剖面形状定 (T26, T28), 用户目视采纳 (T30)。
 HALO_FORWARD = 4.0
+# T68 片基光晕总能量的倍数 (仅 "halo_known_source" 时使用, 乘在 Variation.diffuse_fraction 上: 0.6 → 0.18)。由同一卷 800T 上亮度已知的光源定标:
+# ISO 灰阶卡、灰阶楔 (白纸 / 黑布) 与可调光灯泡亮档三帧; 留出的中档三帧平均偏差 0.24 档 (原核 0.60)。见 docs/tasks/T68_HALATION_KNOWN_SOURCE.md
+HALO_KNOWN_SOURCE = 0.303
 HALATION_MEASURED = 0.1     # 历史实验值，仅供复现；旧 halo_edge 重复解码，倍率证据撤销，见 NONNEUTRAL_CHAIN_AUDIT.md
 # 正常曝光的日光场景, 整张平均密度比灰卡低多少 (Portra 400, 39 张日光 RAW 按胶片测光模型、
 # 不加补偿曝光的中位数, 四分位距 0.11; tools/eval 的 latd 测量)
@@ -116,6 +119,7 @@ class Params:
     #   "camera_glare"   拍摄端 (镜头 / 柔光镜) 的眩光扩散, 不属于胶片 (T20, 参数 CAMERA_GLARE; 可选)
     #   "halo_return"    返回光按实际斜光程 1/cosθ 被各层吸收 (T15, 无自由参数; 可选)
     #   "halo_forward"   光晕核的散射角分布指数 cos^m 改用 HALO_FORWARD (T26; 可选)
+    #   "halo_known_source" 片基光晕的总能量由已知亮度的光源定标 (HALO_KNOWN_SOURCE), 多次往返保留率只计吸收 (T68; 配合 halo_forward; 可选)
     #   "halo_plate"     穿出片基背面的光被相机压片板反射回乳剂 (T15, 反射率 PLATE_REFLECTANCE; 可选)
     #   "halo_plate_lambert" (配合 halo_plate) 压片板按哑光朗伯漫反射处理, 反射率 PLATE_REFLECTANCE_LAMBERT (T36; 可选)
     #   "emulsion_mtf"   乳剂正面散射按 Kodak 5219 官方 MTF: 逐层二维指数 PSF (film.EMULSION_PSF_A_UM), 取代高斯 σ=4 µm (T41; 可选)
@@ -243,6 +247,8 @@ class Engine:
         self.v = variation.sample(p.roll, p.frame, p.lab)
         if "halo_forward" in p.corrections and HALO_FORWARD is not None:     # T26: 角分布指数改用校正值 (各卷相同)
             self.v = replace(self.v, forward=float(HALO_FORWARD))
+        if "halo_known_source" in p.corrections:      # T68: 总能量由已知光源定标, 多次往返只计吸收 (两者一起定的, 不单独使用)
+            self.v = replace(self.v, diffuse_fraction=self.v.diffuse_fraction * HALO_KNOWN_SOURCE, bounce_turbidity=0.0)
         # 参考光源下的测光 / 灰卡: M_ref 接收"反射率" RGB —— 在日光白平衡的输入里,
         # 该光源照亮的中性灰卡本身带着光源的颜色 (钨丝灯下是橙色的), 先乘上它再计算曝光
         from . import lights

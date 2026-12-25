@@ -304,6 +304,11 @@ for _g, _b, _c in (("t64_base", "t62_base", ("measured_daylight",)), ("t64_bw", 
     for _d in (METERING, HIGHLIGHT_RECON, MASK_PLACEMENT, RECON_COLOUR, APERTURE_RANGE, SCAN_SPATIAL, BW_PROFILES, STOPS_SIZE):
         if _b in _d:
             _d[_g] = _d[_b]
+# T68 (docs/tasks/T68_HALATION_KNOWN_SOURCE.md): t68_base = t62_base + 片基光晕由同一卷 800T 上亮度已知的光源定标 (总能量约 0.4 倍, 多次往返的尾部更长)。
+GENERATIONS["t68_base"] = (GENERATIONS["t62_base"][0], GENERATIONS["t62_base"][1] + ("halo_known_source",), GENERATIONS["t62_base"][2])
+for _d in (METERING, HIGHLIGHT_RECON, MASK_PLACEMENT, RECON_COLOUR, APERTURE_RANGE, SCAN_SPATIAL, BW_PROFILES, STOPS_SIZE):
+    if "t62_base" in _d:
+        _d["t68_base"] = _d["t62_base"]
 GENERATIONS["next_sensor"] = GENERATIONS["next"]
 # DIR 层间抑制量按代际覆盖 (materials.DIR_AMOUNT: 档案键 → Emulsion.dir_amount); 未列出的代际不覆盖 (彩色 1.0)
 DIR_AMOUNT = {}
