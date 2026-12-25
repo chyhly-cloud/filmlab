@@ -71,8 +71,8 @@ def develop(eng):
     """→ (first 曲线, A, u 轴, 最终染料 / 银曲线)。first = 一次显影量 / cap; u = logH − first·A; 之后各层独立。"""
     got = {}; f0 = chemistry.develop_image
 
-    def spy(e, logH, tau, inhib, blur, kind="color"):
-        got.update(S=chemistry.kinetic_curve(e.S_nom, tau, e.log_exposure, kind), inhib=inhib); return f0(e, logH, tau, inhib, blur, kind)
+    def spy(e, logH, tau, inhib, blur, kind="color", cross=None):
+        got.update(S=chemistry.kinetic_curve(e.S_nom if cross is None else chemistry.layer_response(e.S_nom, e.log_exposure, *cross), tau, e.log_exposure, kind), inhib=inhib); return f0(e, logH, tau, inhib, blur, kind, cross)
     chemistry.develop_image = spy
     try: st = eng._develop(np.repeat(X_LOG[:, None], 3, 1))
     finally: chemistry.develop_image = f0

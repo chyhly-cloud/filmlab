@@ -1,6 +1,7 @@
 """T73 第 5.16 节: 吸收染料剩下的比例 w。配方原样 (晶体、增感染料、成色剂都不动), 只让三种吸收染料的密度同乘 w。
     FILMLAB_DATA=… python3 tools/eval/t73/washed.py trace 配方名 缓存目录 [光子数]
-    FILMLAB_DATA=… python3 tools/eval/t73/washed.py test  配方名 缓存目录 ATHANOR目录"""
+    FILMLAB_DATA=… python3 tools/eval/t73/washed.py test  配方名 缓存目录 ATHANOR目录
+    FILMLAB_DATA=… python3 tools/eval/t73/washed.py final 配方名 缓存目录 ATHANOR目录 800T配方名 [光子数]      第 5.18 节: w 取配方自己的值, 三项检验, 存下 800T 的配方与光学表"""
 import sys
 from dataclasses import replace
 from multiprocessing import Pool
@@ -14,9 +15,14 @@ GRID = (1.0, .7, .5, .35, .25, .12, 0.0); REAL = np.array([.0650, .0842, .1158, 
 FAST = {"R": "快青", "G": "快品", "B": "快黄-平板"}
 
 
-def trace(name, cache, photons):
+def washed_film(film, ref, now):
+    """5219 → 洗掉一部分吸收染料的 800T: 各类晶体相对本层快层的吸收改变; 曝光仍以快层为准 (画面与灯泡的曝光都是按快层的有效曝光给的)"""
+    rec = {q.name: q.record for _, q in film.classes}; return replace(film, absorbed={n: v * now[n] / ref[n] / (now[FAST[rec[n]]] / ref[FAST[rec[n]]]) for n, v in film.absorbed.items()})
+
+
+def trace(name, cache, photons, grid=GRID):
     b = store.load(name); kw = dict(stack=b["stack"], absorber=b["absorber"], **b["info"].get("optics", {})); s = O.solve(photons, wl=I.WL, edge=b["info"].get("edge", 0.0), **kw); print("增感染料光谱定在 w = 1, 形状误差", np.round(s["spectral_error"], 3), flush=True)
-    for w in GRID:
+    for w in grid:
         ab = {k: (v if k == "shape" else v * w) for k, v in b["absorber"].items()}
         with Pool(4) as p: out = p.map(O._solve_job, [(int(l), photons, s["shapes"], dict(kw, absorber=ab)) for l in I.WL], chunksize=1)
         r = dict(wl=np.array(I.WL), names=out[0]["names"], hist=np.array([o["hist"] for o in out]), escape=np.array([o["escape"] for o in out])); store.save_optics(Path(cache) / f"w{w:.2f}.json", r); print("w", w, flush=True)
@@ -64,18 +70,30 @@ def one(a):
     w, name, cache, root = a; import c41, halo as HL
     b = store.load(name); film, k = store.make(b); eng = c41.setup(); pr = replace(V.C41, rate=b["info"]["cd4_ratio"]); s, s1 = (store.load_optics(Path(cache) / f"w{x:.2f}.json") for x in (w, 1.0)); ref, now = reference(s1), reference(s); c = Chart(root)
     E = c.exposures(s, ref, film); p, rms = c.match(E, film, k, pr, eng); D = c.negative(E, film, k, pr, eng, p[:3], np.arange(len(c.P))) * p[3:6] + np.random.default_rng(0).normal(0, .005, (5, len(c.P), 3)); eps = [c.C.solve(c.x, c.P, d[None])[0][:3] for d in D]
-    rec = {q.name: q.record for _, q in film.classes}; film3 = replace(film, absorbed={n: v * now[n] / ref[n] / (now[FAST[rec[n]]] / ref[FAST[rec[n]]]) for n, v in film.absorbed.items()}); lamps = [HL.bulbs(s, film3, k, lv, verbose=False)[:2] for lv in ((2,), (3,))]
+    lamps = [HL.bulbs(s, washed_film(film, ref, now), k, lv, verbose=False)[:2] for lv in ((2,), (3,))]
     return dict(w=w, eps=np.array(eps), off=p[:3], scale=p[3:6], rms=rms, fast=HL.summary(s, 3200)[0], ratio=c.ratio, lamps=lamps, speed={q: np.log10(now[FAST[q]] / ref[FAST[q]]) for q in "RGB"}, greys=len(c.grey))
 
 
 def test(name, cache, root):
     with Pool(4) as p: out = p.map(one, [(w, name, cache, root) for w in GRID], chunksize=1)
-    for o in out:
-        e = o["eps"]; m = np.abs(np.log2(np.maximum(e[:, 0], 1e-4) / REAL)); print(f"w {o['w']:.2f} | ε 红 {e[:, 0].round(3).tolist()} 平均差 {m.mean():.2f} 档 | 绿 {e[:, 1].round(3).tolist()} | 3200 K 快 / 中 / 慢青 {[round(o['fast'][q], 3) for q in ('快青', '中青', '慢青')]}")
-        print(f"        速度: 预测的变化 (红 绿 蓝) {[round(o['speed'][q], 3) for q in 'RGB']}; 灰格 {o['greys']} 个残差 {o['rms']:.3f} D, 密度倍数 {o['scale'].round(2).tolist()}, 三层零点 {o['off'].round(3).tolist()} → 红 − 蓝 {o['off'][0] - o['off'][2]:+.3f}, 绿 − 蓝 {o['off'][1] - o['off'][2]:+.3f} | 灯泡 中 {o['lamps'][0][0]:.2f} 亮 {o['lamps'][1][0]:.2f} 档", {f"{a}{b}": round(v, 2) for (a, b), v in o["lamps"][0][1].items()}, flush=True)
-    return out
+    for o in out: show(o)
+
+
+def show(o):
+    e = o["eps"]; m = np.abs(np.log2(np.maximum(e[:, 0], 1e-4) / REAL)); print(f"w {o['w']:.2f} | ε 红 {e[:, 0].round(3).tolist()} 平均差 {m.mean():.2f} 档 | 绿 {e[:, 1].round(3).tolist()} | 3200 K 快 / 中 / 慢青 {[round(o['fast'][q], 3) for q in ('快青', '中青', '慢青')]}")
+    print(f"        速度: 预测的变化 (红 绿 蓝) {[round(o['speed'][q], 3) for q in 'RGB']}; 灰格 {o['greys']} 个残差 {o['rms']:.3f} D, 密度倍数 {o['scale'].round(2).tolist()}, 三层零点 {o['off'].round(3).tolist()} → 红 − 蓝 {o['off'][0] - o['off'][2]:+.3f}, 绿 − 蓝 {o['off'][1] - o['off'][2]:+.3f} | 灯泡 中 {o['lamps'][0][0]:.2f} 亮 {o['lamps'][1][0]:.2f} 档", {f"{a}{b}": round(v, 2) for (a, b), v in o["lamps"][0][1].items()}, flush=True)
+    return m.mean()
+
+
+def final(name, cache, root, out, photons):
+    import json, c41
+    p = store._path(name); b = store.load(name); w = round(b["info"]["wash"], 2); film, k = store.make(b); q, P, T, *_ = c41.fit(film, k); d = json.loads(p.read_text()); d["cd4_ratio"] = round(q, 3); p.write_text(json.dumps(d, ensure_ascii=False, indent=1)); print(f"剩下 w = {w:.2f}; D2 C-41 RMS {c41.rms(P - T):.3f} D (≤ 0.10), 速率比 {q:.2f}", flush=True)
+    trace(name, cache, photons, (1.0, w)); o = one((w, name, cache, root)); e = show(o); up = bool((np.diff(o["eps"][:, 0]) > 0).all()); v = [abs(o["off"][i] - o["off"][2]) for i in (0, 1)]
+    for t, ok in ((f"1 色卡五个数: 平均差 {e:.2f} 档 (≤ 0.35), 单调上升 {up}", e <= .35 and up), (f"2 速度差 红 − 蓝 {v[0]:.3f} 绿 − 蓝 {v[1]:.3f} (≤ 0.10)", max(v) <= .10), (f"3 留出灯泡 {o['lamps'][0][0]:.2f} 档 (≤ 0.5)", o["lamps"][0][0] <= .5)): print("检验", t, "通过" if ok else "不通过")
+    s1, s = (store.load_optics(Path(cache) / f"w{x:.2f}.json") for x in (1.0, w)); f = washed_film(film, reference(s1), reference(s)); store.save(out, b, f.absorbed, source=f"docs/tasks/T73_800T_PHYSICAL.md 第 5.18 节: {Path(name).stem} 洗掉一部分吸收染料, 剩 {w}; 光晕能量取自实测 (T68)", cd4_ratio=round(q, 3), wash=w); store.save_optics(out, s)
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "trace": trace(sys.argv[2], sys.argv[3], int(float(sys.argv[4])) if len(sys.argv) > 4 else 500_000)
-    else: test(*sys.argv[2:5])
+    elif sys.argv[1] == "test": test(*sys.argv[2:5])
+    else: final(*sys.argv[2:6], int(float(sys.argv[6])) if len(sys.argv) > 6 else 1_000_000)

@@ -34,9 +34,16 @@ def predict(ratio, eng, film, k, st, zero, process=V.C41, agent="CD-4"):
     return out
 
 
+def fit(film, k):
+    """→ CD-4 ÷ CD-3 还原速率比, 预测, 图, 档, 引擎"""
+    eng = setup(); st, T, z = chart(); f = minimize_scalar(lambda a: rms(predict(np.exp(a), eng, film, k, st, z) - T), bounds=(-1.5, 2), method="bounded"); q = float(np.exp(f.x)); return q, predict(q, eng, film, k, st, z), T, st, z, eng
+
+
+def rms(e): return float(np.sqrt((e ** 2).mean()))
+
+
 if __name__ == "__main__":
-    film, k = store.make(store.load(sys.argv[1])); eng = setup(); st, T, z = chart(); rms = lambda e: float(np.sqrt((e ** 2).mean()))
-    f = minimize_scalar(lambda a: rms(predict(np.exp(a), eng, film, k, st, z) - T), bounds=(-1.5, 2), method="bounded"); q = float(np.exp(f.x)); P = predict(q, eng, film, k, st, z); e = P - T
+    film, k = store.make(store.load(sys.argv[1])); q, P, T, st, z, eng = fit(film, k); e = P - T
     print(f"CD-4 ÷ CD-3 还原速率 ×{q:.2f}: RMS {rms(e):.3f} D (R G B {np.sqrt((e ** 2).mean(0)).round(3)}) 判据 ≤ 0.10:", "通过" if rms(e) <= .10 else "不通过")
     print("不改速率 (×1): RMS %.3f" % rms(predict(1.0, eng, film, k, st, z) - T)); i = [int(np.argmin(abs(st - s))) for s in range(-5, 7)]
     for a in i: print("%+.0f" % st[a], P[a].round(3).tolist(), T[a].round(3).tolist(), e[a].round(3).tolist())
