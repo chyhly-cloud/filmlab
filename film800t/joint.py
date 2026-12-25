@@ -10,6 +10,7 @@ import numpy as np
 
 from . import develop as V, identify as I, image as M, optics as O, recipe as R
 
+USE_HALO = os.environ.get("HALO") == "1"                                                # B 阶段
 WL = tuple(range(400, 661, 20)) + (670, 680, 690, 700, 710, 720, 740); ROOT = Path(__file__).resolve().parents[1]
 LAY = ("快青", "中青", "慢青", "快品", "中品", "慢品", "快黄", "慢黄"); REC = ("R", "G", "B")
 F_MTF = np.array([5, 10, 20, 30, 40, 50, 60, 70.])
@@ -23,6 +24,7 @@ SPEC = [("k_d", np.log(.005), 1.5, 0), ("i50", np.log(5e-4), 2, 0), ("k_s", np.l
     + [(f"D {l}", 0., .3 if l == "快黄" else .2, 1) for l in LAY] + [(f"Ag {l}", 0., .25, 1) for l in LAY] + [(f"亚微米 {l} {i + 1}", -1., 2., 1) for l in I.LAYERS3 for i in range(2)] \
     + [(f"成色剂 {q}", 0., .3, 0) for q in "CMY"] + [(f"产率 {q}", np.log(m), s, 0) for q, m, s in (("C", .85, .2), ("M", .6, .35), ("Y", .9, .15))] + [(f"DIR {q}", 0., .4, 0) for q in "CMY"] + [(f"吸收染料 {q}", np.log(.03), 1.2, 1) for q in REC] \
     + [("混入", np.log(.025), .7, 1), ("粗糙", np.log(1.35), .25, 1), ("红染料峰位", 0., 1., 1), ("红染料长边", np.log(25.), .25, 1), ("红边", 0., 1., 1)]                  # 5.13: 峰位 655 + 10·x nm, 官方红边读图误差 2·x nm
+if USE_HALO: SPEC.append(("洗剩", 0., 1.5, 1))                                              # 5.18: 800T 里吸收染料剩下的比例 = 1 / (1 + e^-x)
 NAMES = [s[0] for s in SPEC]; PRIOR = np.array([s[1] for s in SPEC]); WIDTH = np.array([s[2] for s in SPEC], float); OPT = np.array([bool(s[3]) for s in SPEC]); IX = {n: i for i, n in enumerate(NAMES)}
 
 
@@ -34,7 +36,7 @@ def build(v):
         if l.name in LAY: c = tuple(replace(x, D=x.D * g(f"D {l.name}"), ag=x.ag * g(f"Ag {l.name}"), t=x.t * g("t")) for x in c)
         if l.name in R.SUBMICRON: q, d, i = R.SUBMICRON[l.name]; c = c + tuple(R.Crystal(f"亚微米{q}{k + 1}", q, d[k], 0, a(f"亚微米 {l.name} {k + 1}"), i) for k in range(2))
         out.append(replace(l, crystals=c))
-    return dict(stack=tuple(out), absorber={**{q: g(f"吸收染料 {q}") for q in REC}, "shape": {"R": (655. + 10 * float(v[IX["红染料峰位"]]), O.ABSORBER["R"][1], g("红染料长边"))}}, optics=dict(impurity=g("混入"), rough=g("粗糙")), edge=2 * float(v[IX["红边"]]), kin=V.Kinetics(k_d=g("k_d"), i50=g("i50"), k_s=g("k_s"), d_i=g("d_i"), k_y=g("k_y")),
+    return dict(stack=tuple(out), absorber={**{q: g(f"吸收染料 {q}") for q in REC}, "shape": {"R": (655. + 10 * float(v[IX["红染料峰位"]]), O.ABSORBER["R"][1], g("红染料长边"))}}, optics=dict(impurity=g("混入"), rough=g("粗糙")), wash=float(1 / (1 + np.exp(-v[IX["洗剩"]]))) if "洗剩" in IX else 1.0, edge=2 * float(v[IX["红边"]]), kin=V.Kinetics(k_d=g("k_d"), i50=g("i50"), k_s=g("k_s"), d_i=g("d_i"), k_y=g("k_y")),
                 film=dict(sig_q=g("sig_q"), qe=g("qe"), load=tuple(g(f"成色剂 {q}") for q in "CMY"), gain=tuple(g(f"产率 {q}") for q in "CMY"), dir=tuple(g(f"DIR {q}") for q in "CMY")))
 
 
@@ -56,7 +58,13 @@ def shift_shape(shapes, e0, e1):
 
 
 def optics(pool, builds, shapes, photons):
-    """builds[0] 是形状自洽的那一个"""
+    """builds[0] 是形状自洽的那一个。B 阶段在最后一维再接上吸收染料只剩 wash 倍时的同样一组数 (只算 ≥ 600 nm)"""
+    A = _optics(pool, builds, shapes, photons, WL)
+    if not USE_HALO: return A
+    red = [i for i, l in enumerate(WL) if l >= 600]; B = A.copy(); B[:, red] = _optics(pool, [dict(b, absorber={k: x if k == "shape" else x * b["wash"] for k, x in b["absorber"].items()}) for b in builds], shapes, photons, [WL[i] for i in red]); return np.concatenate([A, B], -1)
+
+
+def _optics(pool, builds, shapes, photons, WL):
     sub = [WL[i::4] for i in range(4)]; va = [(b["stack"], b["absorber"], b["optics"], shift_shape(shapes, builds[0]["edge"], b["edge"])) for b in builds]; r = pool.map(_optics_job, [(s, va, photons) for s in sub], chunksize=1); n = min(x.shape[2] for x in r); out = np.empty((len(builds), len(WL), n, r[0].shape[3]))
     for i, q in enumerate(r): out[:, i::4] = q[:, :, :n]
     return out
@@ -75,7 +83,7 @@ def condense(b, A, T=3200):
 
 def halo(b, A, T=T_LAMP, layer="快青"):
     """→ (ln(返回 ÷ 直接), 各环的份额), 与 T68 的实测同一定义: 红记录在暗处 (快层) 的光晕能量"""
-    w = np.array(WL, float); q = np.einsum("l,lf->f", I.photons_per_lxs(w, T) * np.gradient(w), A[:, class_names(b["stack"]).index(layer)]); r = q[1 + len(F_MTF):]; return float(np.log(max(r.sum(), 1e-12) / q[0])), r / max(r.sum(), 1e-12)
+    w = np.array(WL, float); q = np.einsum("l,lf->f", I.photons_per_lxs(w, T) * np.gradient(w), A[:, class_names(b["stack"]).index(layer)]); q = q[-(len(F_MTF) + len(RINGS)):]; r = q[1 + len(F_MTF):]; return float(np.log(max(r.sum(), 1e-12) / q[0])), r / max(r.sum(), 1e-12)
 
 
 def reshape(b, A, shapes):
@@ -147,9 +155,6 @@ def observe(b, A):
     ab, om = condense(b, A); film, k = make(b, ab); D, g = I.curve_and_interimage(film, k); s, m = grain(film, k); o = np.array([[np.interp(m[i, c], *official_grain()[c]) for c in range(3)] for i in range(len(m))]); return dict(curve=D, inter=g, mtf=mtf(film, k, om), grain=s, grain_official=o, halo=halo(b, A))
 
 
-USE_HALO = os.environ.get("HALO") == "1"
-
-
 def residual(v, q): return np.r_[((q["curve"] - I.official()) / SD["curve"]).ravel() * np.sqrt(8 / len(I.X)), ((q["mtf"] - MTF) / SD["mtf"]).ravel(), (np.log(q["grain"] / q["grain_official"]) / SD["grain"]).ravel(), (q["inter"] - I.INTERIMAGE) / SD["inter"], *([(q["halo"][0] - HALO) / SD_HALO] if USE_HALO else []), (v - PRIOR) / WIDTH]
 
 
@@ -194,7 +199,7 @@ def show(v, q):
     print("离先验 (标准差):", {n: round(float(x), 1) for n, x in zip(NAMES, (v - PRIOR) / WIDTH) if abs(x) > .7}); b = build(v)
     for l in b["stack"]:
         if l.crystals: print("  ", l.name, "; ".join(f"{c.name} {c.D:.2f}×{c.t:.3f} {c.ag:.3f} g" if c.t else f"{c.name} {c.D:.2f} {c.ag:.3f} g" for c in l.crystals))
-    print("   吸收染料", {a: round(x, 3) for a, x in b["absorber"].items() if a != "shape"}, "红染料 峰位 / 短波半宽 / 长波半宽 nm", [round(x, 1) for x in b["absorber"]["shape"]["R"]], b["kin"], {a: np.round(x, 2).tolist() for a, x in b["film"].items()}); print("曲线 C M Y 预测 − 官方 (−6…+8 档, 每 2 档)", (q["curve"] - I.official())[4::4].round(3).T.tolist())
+    print("   800T 里吸收染料剩下", round(b["wash"], 3)); print("   吸收染料", {a: round(x, 3) for a, x in b["absorber"].items() if a != "shape"}, "红染料 峰位 / 短波半宽 / 长波半宽 nm", [round(x, 1) for x in b["absorber"]["shape"]["R"]], b["kin"], {a: np.round(x, 2).tolist() for a, x in b["film"].items()}); print("曲线 C M Y 预测 − 官方 (−6…+8 档, 每 2 档)", (q["curve"] - I.official())[4::4].round(3).T.tolist())
     for j, c in enumerate("RGB"): print("MTF", c, q["mtf"][j].round(2).tolist(), "官方", MTF[j].tolist())
     print("颗粒 预测 ÷ 官方 (−3 / 0 / +2 / +4 档)", (q["grain"] / q["grain_official"]).round(2).T.tolist(), "层间", q["inter"].round(2).tolist(), flush=True)
 
@@ -208,4 +213,4 @@ def start(name):
 if __name__ == "__main__":
     from . import store
     v, q, shapes, A, (jh, C) = identify(int(sys.argv[1]), v=start(sys.argv[3]) if len(sys.argv) > 3 else None); b = build(v); ab, om = condense(b, A); e = errors(q)
-    store.save(sys.argv[2], b, ab, source="docs/tasks/T73_800T_PHYSICAL.md: 样品 200 (US 6,815,153) 用柯达 5219 官方数据联合反推" + (", 光晕能量取自 T68 实测" if USE_HALO else "; 没有用任何 800T 照片"), optics=b["optics"], edge=b["edge"], weighted_errors=e, v=dict(zip(NAMES, np.round(v, 5).tolist())), halo_sd_ln=float(np.sqrt(jh @ C @ jh)), halo_slopes=dict(zip(NAMES, np.round(jh, 3).tolist())), posterior_sd=dict(zip(NAMES, np.round(np.sqrt(np.diag(C)), 3).tolist()))); show(v, q)                              # 先存后印: 打印出错不能丢结果
+    store.save(sys.argv[2], b, ab, source="docs/tasks/T73_800T_PHYSICAL.md: 样品 200 (US 6,815,153) 用柯达 5219 官方数据联合反推" + (", 光晕能量取自 T68 实测" if USE_HALO else "; 没有用任何 800T 照片"), optics=b["optics"], edge=b["edge"], wash=b["wash"], weighted_errors=e, v=dict(zip(NAMES, np.round(v, 5).tolist())), halo_sd_ln=float(np.sqrt(jh @ C @ jh)), halo_slopes=dict(zip(NAMES, np.round(jh, 3).tolist())), posterior_sd=dict(zip(NAMES, np.round(np.sqrt(np.diag(C)), 3).tolist()))); show(v, q)                              # 先存后印: 打印出错不能丢结果
