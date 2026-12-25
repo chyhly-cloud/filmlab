@@ -18,6 +18,8 @@ LED 的蓝光峰 —— 这正是 CineStill 800T 在荧光灯下偏青绿、在�
 """
 from dataclasses import dataclass
 from functools import lru_cache
+import json
+from pathlib import Path
 import warnings
 
 import numpy as np
@@ -255,6 +257,37 @@ def linear_response(light_spec, receiver_weights, white_preserving=False, space=
     if space == "xyz":
         return lambda x: np.clip(np.asarray(x) @ to_xyz, 0.0, None) @ M
     return lambda x: np.asarray(x) @ M
+
+
+@lru_cache(maxsize=1)
+def measured_reflectances():
+    """T64: 190 条实测反射光谱 (rawtoaces-data, Apache-2.0) + 中性灰阶, 用于拟合 measured_response。"""
+    d = json.loads((Path(__file__).parent / "data" / "training_reflectance.json").read_text())
+    assert d["wavelengths"] == [380, 780, 5] and len(WAVELENGTHS) == 81
+    return np.vstack([np.clip(np.array(d["reflectance"], float), 1e-4, 1.0), np.linspace(0.03, 0.9, 20)[:, None] * np.ones((1, 81))])
+
+
+def measured_response(light_spec, receiver_weights):
+    """T64: 场景线性 RGB (日光白平衡) → 该光源下接收者的响应; 训练集是实测反射光谱, 日光与人造光同一形式。
+    响应 = 截去负值的 sRGB 三通道与 XYZ 三通道的非负线性组合 (XYZ 本身非负; sRGB 通道更窄), 每个接收者各自按相对误差加权, 白点精确。
+    合成的 sigmoid 光谱在吸收区降到 0, 会把青色物体的红层曝光算低 0.1–0.4 (log10); 真实颜料在那里仍有反射。
+    一次齐次: 曝光倍数只改变亮度。docs/tasks/T64_MEASURED_SPECTRA.md"""
+    from scipy.optimize import nnls
+    L = np.asarray(light_spec, float)
+    L = L / (camera_rgb(L) @ np.array([0.2126, 0.7152, 0.0722]))
+    to_xyz = np.linalg.inv(_daylight_wb()[0]).T
+
+    def feat(x):
+        x = np.asarray(x, float)
+        return np.concatenate([np.clip(x, 0.0, None), np.clip(x @ to_xyz, 0.0, None)], -1)
+    rad = measured_reflectances() * L
+    X, Y, wx, wy = feat(camera_rgb(rad)), rad @ receiver_weights, feat(camera_rgb(L)), L @ receiver_weights
+    M = np.zeros((6, Y.shape[1]))
+    for k in range(Y.shape[1]):
+        if wy[k] > 0:
+            m = nnls(X / np.maximum(Y[:, k:k + 1], 1e-9 * wy[k]), np.ones(len(X)), maxiter=2000)[0]
+            M[:, k] = m * wy[k] / (wx @ m)
+    return lambda x: feat(x) @ M
 
 
 def response_under(light_spec, receiver_weights):

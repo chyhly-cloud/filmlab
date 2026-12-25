@@ -246,7 +246,8 @@ class Engine:
         # 参考光源下的测光 / 灰卡: M_ref 接收"反射率" RGB —— 在日光白平衡的输入里,
         # 该光源照亮的中性灰卡本身带着光源的颜色 (钨丝灯下是橙色的), 先乘上它再计算曝光
         from . import lights
-        _m_ref = film.exposure_response(st, ref, p.lens_filter)
+        _method = self._map_method = "measured" if "measured_spectra" in p.corrections else "spectral"       # T64
+        _m_ref = film.exposure_response(st, ref, p.lens_filter, _method)
         _ill_ref = self._ill_ref = lights.light_rgb(spectral.illuminant(ref))
         self.M_ref = lambda rgb: _m_ref(np.asarray(rgb) * _ill_ref)
         scene_ill = lights.WB_REFERENCE if p.scene_illuminant == "raw" else p.scene_illuminant
@@ -255,22 +256,22 @@ class Engine:
             if p.scene_illuminant not in ("raw", None) else np.ones(3)
         self._scene_spec = spectral.illuminant(scene_ill or ref)
         self._scene_daylight = re.fullmatch(r"D\d+", str(scene_ill or ref)) is not None     # RAW 的颜色矩阵就在日光下标定, 日光类不再修正 (T63)
-        self.M = film.exposure_response(st, scene_ill or ref, p.lens_filter)
-        self.halo = self._halation_response(st, scene_ill or ref, p.lens_filter, self.v, self._back_reflect) \
+        self.M = film.exposure_response(st, scene_ill or ref, p.lens_filter, _method)
+        self.halo = self._halation_response(st, scene_ill or ref, p.lens_filter, self.v, self._back_reflect, _method) \
             if e.halation > 0 and p.exposure_hook is None else None
         g = self._expose_lin(np.full((1, 1, 3), GRAY), self.M_ref, compensation=False)[0, 0]
         self.log_k = _speed_point(e) - np.log10(g[1])        # 测光 (透过滤镜, 含滤镜因数)
         if p.filter_factor is not None:
             # T49 摄影师的做法: 测光读数不含滤镜 (外置测光表, 或取下滤镜读数), 拍摄时按公布的滤镜系数 F 增加曝光
             # (开大光圈 / 放慢快门 log2 F 档)。与透过滤镜测光的差别 = 公布系数与该片实际系数之比。
-            _m_open = film.exposure_response(st, ref, None)
+            _m_open = film.exposure_response(st, ref, None, _method)
             g0 = self._expose_lin(np.full((1, 1, 3), GRAY), lambda rgb: _m_open(np.asarray(rgb) * _ill_ref),
                                   compensation=False)[0, 0]
             self.log_k = _speed_point(e) - np.log10(g0[1]) + np.log10(float(p.filter_factor))
         self.layer_cal = np.zeros(3)
         if e.design == "reversal" and isinstance(p.film, str):
             # 有 S0 扩展 (如红外层映射) 时, 它和滤镜一起构成一种独立的乳剂, 需要整体校准
-            self.layer_cal = _calibrate_reversal(self) if p.exposure_hook is not None else _material_calibration(e.key)
+            self.layer_cal = _calibrate_reversal(self) if p.exposure_hook is not None else _material_calibration(e.key, _method)
         self.px_um = 10.0
         # 正像还是负像由化学结果决定, 不由胶片类型决定
         self.polarity = self._polarity()
@@ -437,7 +438,7 @@ class Engine:
         if not hasattr(self, "_halo_ref_cache"):
             st = self.e.stock
             self._halo_ref_cache = self._halation_response(st, st.reference_illuminant, self.p.lens_filter, self.v,
-                                                           self._back_reflect)
+                                                           self._back_reflect, self._map_method)
         return self._halo_ref_cache
 
     def _halo_oblique_densities(self):
@@ -631,6 +632,8 @@ class Engine:
                 method += "_xyz"                                                  # T16 诊断: 三层都在 XYZ 里
             elif method != "spectral" and "blue_xyz" in p.corrections:
                 method += "_bxyz"                                                 # T16: 蓝层在 XYZ 里非负映射
+            if "measured_spectra" in p.corrections:                                   # T64
+                method = "measured"
             x = rgb if p.camera is None or c.key == "daylight" else p.camera.observe(rgb, spec)      # T61 / T63
             H += wk[..., None] * film.expose(x, film.exposure_response(e.stock, spec, p.lens_filter, method))
             if src is not None:
@@ -867,7 +870,7 @@ def _calibrate_reversal(eng):
 
 
 @lru_cache(maxsize=None)
-def _material_calibration(key: str):
+def _material_calibration(key: str, method: str = "spectral"):
     """反转片材料校准: 标准 E-6、参考光源下, 求三层的曝光偏移让中灰中性 (只做一次)。"""
     eng = Engine.__new__(Engine)
     eng.p = Params(film=emulsion(key), grain=0, roll=None)
@@ -875,7 +878,7 @@ def _material_calibration(key: str):
     eng.proc = PROCESSES[e.native_process]
     eng.v = variation.NOMINAL
     from . import lights
-    _m = film.exposure_response(e.stock, e.stock.reference_illuminant)
+    _m = film.exposure_response(e.stock, e.stock.reference_illuminant, None, method)
     _ill = lights.light_rgb(spectral.illuminant(e.stock.reference_illuminant))
     eng.M_ref = eng.M = lambda rgb: _m(np.asarray(rgb) * _ill)
     g = film.expose(np.full((1, 3), GRAY), eng.M_ref)[0]

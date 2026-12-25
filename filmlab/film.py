@@ -31,6 +31,8 @@ def exposure_response(stock: Stock, light, scene_filter=None, method="spectral")
             linear   = 该光源下训练出的线性映射 (人造光源下更稳更准, 见 tools/check_lights.py)。"""
     from . import lights
     sens = 10.0 ** stock.log_sensitivity
+    if method == "measured":                 # T64: 实测反射光谱训练, 日光与人造光同一形式
+        return lights.measured_response(_spec(light), _filt(scene_filter)[:, None] * sens)
     if method.startswith("linear"):          # linear / linear_wp / linear_xyz / linear_wp_xyz (T16)
         return lights.linear_response(_spec(light), _filt(scene_filter)[:, None] * sens,
                                       white_preserving="_wp" in method, space=_space(method))
@@ -309,6 +311,8 @@ def halation_response(stock: Stock, light, scene_filter, v, back_reflect: float,
     sens = 10.0 ** stock.log_sensitivity
     unit = ((E * F) @ sens) / ((E * F) @ direct)      # 吸收 → datasheet 曝光单位 (按中灰)
     w = F[:, None] * T_down[:, None] * back * v.diffuse_fraction * back_reflect * unit[None, :]
+    if method == "measured":
+        return lights.measured_response(E, w)
     if method.startswith("linear"):
         return lights.linear_response(E, w, white_preserving="_wp" in method, space=_space(method))
     return lights.response_under(E, w)
@@ -448,6 +452,8 @@ def halation_response_transport(stock: Stock, light, scene_filter, v, back_refle
     ratio = _halo_transport_table()[0]
     E, F = _spec(light), _filt(scene_filter)
     w = F[:, None] * (10.0 ** stock.log_sensitivity) * ratio * back_reflect
+    if method == "measured":
+        return lights.measured_response(E, w)
     if method.startswith("linear"):
         return lights.linear_response(E, w, white_preserving="_wp" in method, space=_space(method))
     return lights.response_under(E, w)
