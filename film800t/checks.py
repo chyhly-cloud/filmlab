@@ -34,7 +34,7 @@ def v2():
 
 
 # US 5,302,499 的多层片, 自上而下。AHU: 黑色胶体银 0.236 g/m², 密度 0.9 [A]
-AHU = 0.9
+AHU = 0.9; NONE = {"R": 1.0, "G": 1.0, "B": 1.0, "": 1.0}      # 这些 1991 年的片子没有染料分层
 def film(no):
     r = lambda D, t, ag, i=.04: C(f"红 {D}×{t}", "R", D, t, ag, i); g = lambda D, t, ag, i=.04: C(f"绿 {D}×{t}", "G", D, t, ag, i); b = lambda D, t, ag, i=.04: C(f"蓝 {D}×{t}", "B", D, t, ag, i); lip = C("Lippmann", "", .06, 0, .108, 0)
     if no in (201, 204):
@@ -61,7 +61,7 @@ WL = (600, 640, 680); FREQ = (2.5, 5, 50, 80)
 
 def _job(a):
     no, lam, D, photons, kw = a; s = film(no); tot = sum(l.um for l in s); ab = np.full(len(s), D * np.log(10) / tot); ab[-1] += AHU * np.log(10) / s[-1].um
-    r = O.trace(lam, photons, seed=no * 1000 + lam + int(D * 100), stack=s, absorb=ab, **kw); ix = [i for i, q in enumerate(r["record"]) if q == "R"]; return no, D, lam, [r["names"][i] for i in ix], r["hist"][ix].sum(1), r["hist"][ix].sum((1, 2))
+    r = O.trace(lam, photons, seed=no * 1000 + lam + int(D * 100), stack=s, absorb=ab, **{"layering": NONE, "masks": False, **kw}); ix = [i for i, q in enumerate(r["record"]) if q == "R"]; return no, D, lam, [r["names"][i] for i in ix], r["hist"][ix].sum(1), r["hist"][ix].sum((1, 2))
 
 
 def v3(photons=60_000, only=None, **kw):

@@ -57,11 +57,19 @@ BANDS = {"R": (565, 740), "G": (470, 620), "B": (380, 530)}           # 每种�
 LAM = np.arange(400, 721, 20)                                         # 追踪的波长 (nm)
 
 
-@lru_cache(1)
-def official_sensitivity():
-    """柯达 5219 官方光谱感光度 [O] → (波长 nm, (81, 3) 按光子计的相对灵敏度 R G B, 各自峰值 1)"""
-    from filmlab.stocks import WAVELENGTHS, load_stock
-    s = 10.0 ** load_stock("kodak_vision3_500t").log_sensitivity / WAVELENGTHS[:, None]; return WAVELENGTHS, s / s.max(0)
+CHART_END = {"R": 680.0, "G": 600.0, "B": 530.0}                        # 官方光谱感光度曲线在长波侧的最后一点 (nm) [O]
+KT_LN10 = 8.617e-5 * 296 * np.log(10)                                   # eV, 室温
+
+
+@lru_cache(4)
+def official_sensitivity(tail="kT"):
+    """柯达 5219 官方光谱感光度 [O] → (波长 nm, (81, 3) 按光子计的相对灵敏度 R G B, 各自峰值 1)。
+    官方图到 680 / 600 / 530 nm 为止。之后 tail = "kT": 吸收边的玻尔兹曼尾, 每低 kT ln10 能量降 10 倍 (红端 0.44 / 10 nm, 与官方曲线末端实测斜率 0.44 相同); "archive": 档案里的外推 (0.34 → 0.19 / 10 nm, 越来越缓)"""
+    from filmlab.stocks import WAVELENGTHS as W, load_stock
+    s = 10.0 ** load_stock("kodak_vision3_500t").log_sensitivity / W[:, None]
+    if tail == "kT":
+        for c, q in enumerate("RGB"): e = CHART_END[q]; o = W > e; s[o, c] = np.interp(e, W, s[:, c]) * 10.0 ** (-(1239.84 / e - 1239.84 / W[o]) / KT_LN10)
+    return W, s / s.max(0)
 
 
 def dye_cross_section(record, shape=None):
@@ -89,23 +97,37 @@ def absorptance(t, nc, ng, lam):
     return o
 
 
-def filter_alpha(layer, lam):
-    """溶解 / 微晶滤光染料 (1/µm)。黄滤光染料 [A]: 440 nm 处密度 0.75, 500 nm 以上透明; 只影响蓝光"""
-    return .75 * np.log(10) / layer.um / (1 + np.exp((lam * 1000 - 490) / 9)) if layer.filter == "yellow" else 0.0
+@lru_cache(1)
+def mask_density():
+    """5219 官方最低密度 [O] 拆分 → (波长, 品色遮罩密度, 黄色遮罩密度, dict)。
+    最低密度 = 中性底 a + 灰雾 q·(青 + 品 + 黄) + 遮罩; a、q 由 680–780 nm (只有青灰雾) 定, 品、黄灰雾取与青相同。
+    540 nm 以上余量全归品色遮罩 (在红层), 以下按偶氮染料的一般形状外推 [A], 其余归黄色遮罩 (在绿层)。"""
+    from filmlab.stocks import WAVELENGTHS as W, load_stock
+    s = load_stock("kodak_vision3_500t"); C = s.dye_density; ir = W >= 680; a, q = np.linalg.lstsq(np.c_[np.ones(ir.sum()), C[ir, 0]], s.base_density[ir], rcond=None)[0]
+    r = np.maximum(s.base_density - a - q * C.sum(1), 0); top = r[(W >= 540) & (W <= 580)].mean(); M = np.where(W >= 540, r, top * np.interp(W, [400, 440, 460, 480, 500, 520, 540], [.30, .30, .32, .42, .60, .80, r[W == 540][0] / top]))
+    M = np.where(W >= 690, 0, M); return W, M, np.maximum(r - M, 0) * (W < 540), dict(base=float(a), fog=float(q))
 
 
-def trace(lam_nm, photons=1_000_000, seed=1, *, stack=R.STACK, base_um=R.BASE_UM, shrink=R.SHRINK, plate_rho=0.0, shapes=None, dye_scale=1.0, cos0=1.0, sig=R.SIG_D, scat=1.0, n_top=1.0, n_bot=1.0, n_base=R.N_BASE, absorb=None):
+def filter_alpha(layer, lam, stack=None, masks=True):
+    """溶解吸收 (1/µm, 自然对数)。黄滤光染料 [A]: 440 nm 处密度 0.75, 500 nm 以上透明; 只影响蓝光。带色成色剂按用量分到各层"""
+    a = .75 * np.log(10) / layer.um / (1 + np.exp((lam * 1000 - 490) / 9)) if layer.filter == "yellow" else 0.0
+    if masks and layer.mask and stack is not None:
+        w, M, Y, _ = mask_density(); tot = sum(l.mask[1] for l in stack if l.mask and l.mask[0] == layer.mask[0]); a += float(np.interp(lam * 1000, w, M if layer.mask[0] == "M" else Y)) * np.log(10) * layer.mask[1] / tot / layer.um
+    return a
+
+
+def trace(lam_nm, photons=1_000_000, seed=1, *, stack=R.STACK, base_um=R.BASE_UM, shrink=R.SHRINK, plate_rho=0.0, shapes=None, dye_scale=1.0, cos0=1.0, sig=R.SIG_D, scat=1.0, n_top=1.0, n_bot=1.0, n_base=R.N_BASE, absorb=None, masks=True, layering=None, base_density=0.0):
     """一个波长 → dict(names, record, hist (类型, 直接 / 返回, 半径), escape, angle)。hist 归一为 "每个进入乳剂的光子"。
     absorb: 各层另加的溶解染料吸收 (1/µm, 自然对数), 长度 = 层数; n_top / n_bot: 片外介质"""
     lam = lam_nm / 1000; ng = R.n_gel(lam); rho = R.dye_per_nm2()[0]; P, S, names, rec = [], [], [], []
     for il, l in enumerate(stack):
         for c in l.crystals:
-            w, x = dye_cross_section(c.record, (shapes or {}).get(c.record)) if c.record else (np.array([0, 1e4]), np.zeros(2)); x = float(np.interp(lam_nm, w, x)) * dye_scale
+            w, x = dye_cross_section(c.record, (shapes or {}).get(c.record)) if c.record else (np.array([0, 1e4]), np.zeros(2)); x = float(np.interp(lam_nm, w, x)) * dye_scale * (layering or R.LAYERING)[c.record]
             if c.t:
                 nc = crystal_index(c, lam, 2 * rho * x * R.DYE_ORIENT); cdf, qs = plate_dir(c.D, c.t, nc, ng, lam, sig); P.append((il, R.number_density(c) * np.exp(R.SIG_D ** 2 - sig ** 2), c.D, sig, c.t, cdf.ravel(), qs * scat, absorptance(c.t, nc, ng, lam), c))
             else:
                 k = (6 / c.D * rho * x + R.alpha_intrinsic(lam, c.iodide)) * lam / (4 * np.pi); qs, qa, mu = sphere(c.D, complex(R.n_agbr(lam), k), ng, lam); a = R.number_density(c) * np.pi / 4 * c.D ** 2 / l.um; S.append((il, qs * a, qa * a, mu, c))
-    h = np.array([l.um for l in stack] + [base_um]); n = np.array([ng] * len(stack) + [n_base]); al = np.array([filter_alpha(l, lam) for l in stack] + [0.0]) + (0.0 if absorb is None else np.r_[absorb, 0.0]); f = lambda j: np.array([p[j] for p in P], float); cat = lambda v: np.concatenate(v) if v else np.zeros(1); nb = len(EDGES) - 1; H = np.zeros((len(P) + len(S), 2, nb + 1)); esc, ang = np.zeros(4), np.zeros(90)
+    h = np.array([l.um for l in stack] + [base_um]); n = np.array([ng] * len(stack) + [n_base]); al = np.array([filter_alpha(l, lam, stack, masks) for l in stack] + [base_density * np.log(10) / base_um]) + (0.0 if absorb is None else np.r_[absorb, 0.0]); f = lambda j: np.array([p[j] for p in P], float); cat = lambda v: np.concatenate(v) if v else np.zeros(1); nb = len(EDGES) - 1; H = np.zeros((len(P) + len(S), 2, nb + 1)); esc, ang = np.zeros(4), np.zeros(90)
     lib().trace(len(h), h, n, al, len(P), np.array([p[0] for p in P], np.int32), *[f(j) for j in range(1, 5)], cat([p[5] for p in P]), cat([p[6] for p in P]), cat([p[7] for p in P]), len(S), np.array([s[0] for s in S], np.int32), np.array([s[1] for s in S]), np.array([s[2] for s in S]), cat([s[3] for s in S]), NQ, lam, shrink, plate_rho, cos0, n_top, n_bot, photons, seed, nb, EDGES, H, esc, ang)
     cs = [p[-1] for p in P] + [s[-1] for s in S]; return dict(lam=lam_nm, names=[c.name for c in cs], record=[c.record for c in cs], hist=H / photons, escape=esc / photons, angle=ang / photons)
 
@@ -114,3 +136,26 @@ def mtf(hist, f, exact=False):
     """径向吸收分布 (各环的光子数) → 频率 f (c/mm) 处的 MTF (环内均匀, 零阶 Hankel 变换)"""
     from scipy.special import j1
     r = EDGES; k = 2 * np.pi * np.asarray(f, float)[:, None] / 1000; F = lambda x: np.where(x > 0, x * j1(k * x) / k, 0.0); a = 2 * (F(r[1:]) - F(r[:-1])) / (r[1:] ** 2 - r[:-1] ** 2); return a @ hist[:-1] / hist.sum()
+
+
+RECORDS = "RGB"
+
+
+def _solve_job(a):
+    lam, photons, shapes, kw = a; r = trace(lam, photons, seed=lam, shapes=shapes, **kw); return r
+
+
+def solve(photons=200_000, rounds=4, wl=tuple(range(400, 741, 20)), procs=4, verbose=False, **kw):
+    """全部波长的追踪, 染料光谱形状自洽: 迭代到 "快层每颗晶体的直接吸收" 随波长的形状 = 官方光谱感光度 (吸收总量由染料分子数与振子强度固定, 不动)。
+    → dict(wl, names, record, hist (波长, 类型, 直接 / 返回, 半径), escape, angle, shapes)"""
+    from multiprocessing import Pool
+    W, s = official_sensitivity(); shapes = None; wl = np.array(wl)
+    with Pool(procs) as p:
+        for k in range(rounds):
+            out = p.map(_solve_job, [(int(l), photons if k == rounds - 1 else photons // 4, shapes, kw) for l in wl], chunksize=1); H = np.array([o["hist"] for o in out]); rec = out[0]["record"]; new = {}; err = []
+            for c, q in enumerate(RECORDS):
+                fast = out[0]["names"].index({"R": "快青", "G": "快品", "B": "快黄-平板"}[q]); got = H[:, fast, 0].sum(1); want = np.interp(wl, W, s[:, c]); band = (wl >= BANDS[q][0]) & (wl <= BANDS[q][1]) & (want > 1e-3); g, w_ = got / got[band].max(), want / want[band].max(); err.append(float(np.abs(g - w_)[band].max()))
+                ratio = np.clip(np.where(g > 1e-4, w_ / np.maximum(g, 1e-4), 1), .2, 5) ** .8; old = np.interp(wl[band], *(shapes[q] if shapes else (np.array([0., 1e4]), np.ones(2)))); new[q] = (wl[band].astype(float), old * ratio[band])
+            if verbose: print("第", k + 1, "轮, 光谱形状最大差 R G B", np.round(err, 3), flush=True)
+            if k < rounds - 1: shapes = new
+    return dict(wl=wl, names=out[0]["names"], record=rec, hist=H, escape=np.array([o["escape"] for o in out]), angle=np.array([o["angle"] for o in out]), shapes=shapes, spectral_error=err)

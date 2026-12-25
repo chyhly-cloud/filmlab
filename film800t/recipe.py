@@ -12,7 +12,10 @@ RHO_GEL, RHO_ORG, SOLVENT = 1.35, 1.05, 1.0               # 干明胶密度 [L];
 N_BASE, BASE_UM = 1.48, 130.0                             # 三醋酸纤维素折射率 [L]; 片基厚 (与 filmlab 相同)
 SIG_D = 0.30                                              # 平板晶体直径的对数标准差 [A] (现代单分散平板乳剂 0.2–0.4)
 SHRINK = 8.0                                              # 湿涂层厚 ÷ 干层厚, 决定晶体有多平 [A]
-DYE_MW, DYE_F, DYE_ORIENT = 750.0, 1.0, 1.5               # 增感染料分子量 [A]; 振子强度 [L, 花青染料 0.9–1.2]; 跃迁矩平躺在晶面上 → 相对各向同性 ×1.5 [L]
+DYE_F, DYE_ORIENT = 1.0, 1.5                              # 振子强度 [L, 花青染料 0.9–1.2]; 跃迁矩平躺在晶面上 → 相对各向同性 ×1.5 [L]
+MOL_DYE = [(2.1, .09, 1.3), (1.9, .139, .9), (2.0, .08, 1.4), (1.7, .145, .85), (1.7, .15, .9)]          # 直径, 厚, 毫摩尔 / mol Ag [P, US 5,302,499 的红、绿平板乳剂]
+LAYERING = {"R": 1.38, "G": 1.38, "B": 1.0, "": 1.0}      # 染料分层的吸收增益: 5219 的红、绿层都用 [O, 柯达 5219 数据表与 5203 技术背景]; 增益 [P, US 6,143,486 表 IV–VI 平板乳剂 7 个实测的平均]
+DYE_MW = 750.0                                            # [A] 只用于核对样品 200 的毫克数, 不进计算
 GREEN_DYE = [(0.55, .12, 661.0), (0.78, .12, 776.0), (1.35, .132, 633.0), (2.25, .125, 550.5), (1.30, .128, 603.5), (1.16, .123, 603.5), (2.5, .127, 550.5)]  # 直径, 厚, mg / mol Ag [P] 乳剂 A–D, F, G, J
 
 
@@ -33,6 +36,7 @@ class Layer:
     organic: float = 0.0                         # 成色剂等 g/m² (不含溶剂)
     crystals: tuple = field(default_factory=tuple)
     filter: str = ""
+    mask: tuple = ()                             # (种类 "M" 品色遮罩 / "Y" 黄色遮罩, 用量 g/m²): 带色成色剂, 曝光时就在片子里
 
     @property
     def um(self):
@@ -45,13 +49,13 @@ STACK = (                                        # 自上而下 [P]
     Layer("快黄", 1.62, .392, (Crystal("快黄-三维", "B", 1.71, 0, 1.075, .105), Crystal("快黄-平板", "B", 2.6, .13, .215, .04))),
     Layer("慢黄", 1.59, .66, (Crystal("慢黄-大", "B", 2.61, .13, .626, .04), Crystal("慢黄-中", "B", 1.5, .13, .136, .04), Crystal("慢黄-小", "B", .70, .13, .115, .04))),
     Layer("黄滤光层", .592, .13, filter="yellow"),
-    Layer("快品", 1.18, .103, (Crystal("快品", "G", 2.5, .127, .861, .045),)),
-    Layer("中品", 1.21, .165, (Crystal("中品", "G", 1.30, .128, .968, .03),)),
-    Layer("慢品", .915, .355, (Crystal("慢品", "G", .55, .12, .592, .03),)),
+    Layer("快品", 1.18, .103, (Crystal("快品", "G", 2.5, .127, .861, .045),), mask=("Y", .019)),
+    Layer("中品", 1.21, .165, (Crystal("中品", "G", 1.30, .128, .968, .03),), mask=("Y", .048)),
+    Layer("慢品", .915, .355, (Crystal("慢品", "G", .55, .12, .592, .03),), mask=("Y", .129)),
     Layer("隔层", .915, .065),
-    Layer("快青", 1.29, .164, (Crystal("快青", "R", 2.18, .122, .807, .045),)),
+    Layer("快青", 1.29, .164, (Crystal("快青", "R", 2.18, .122, .807, .045),), mask=("M", .010)),
     Layer("中青", 1.40, .179, (Crystal("中青", "R", 1.16, .124, .968, .037),)),
-    Layer("慢青", 1.70, .347, (Crystal("慢青", "R", .90, .11, .699, .024),)),
+    Layer("慢青", 1.70, .347, (Crystal("慢青", "R", .90, .11, .699, .024),), mask=("M", .011)),
 )
 
 
@@ -72,11 +76,13 @@ def alpha_intrinsic(lam, iodide):
     return float(np.exp(a0))
 
 
+def _per_nm2(D, t, mmol):
+    return mmol * 1e-3 * 6.022e23 / (M_AGBR / RHO_AGBR * (2 / t + 4 / D) * 1e4 * 1e14)
+
+
 def dye_per_nm2():
-    """晶面上每 nm² 的增感染料分子数: 七种绿敏乳剂的专利用量 ÷ 晶体表面积, 取平均"""
-    vm = M_AGBR / RHO_AGBR                      # cm³/mol
-    q = [mg / 1000 / DYE_MW * 6.022e23 / (vm * (2 / t + 4 / D) * 1e4 * 1e14) for D, t, mg in GREEN_DYE]
-    return float(np.mean(q)), float(np.std(q))
+    """晶面上每 nm² 的第一层增感染料分子数: 专利直接给毫摩尔数的五种乳剂"""
+    q = [_per_nm2(*x) for x in MOL_DYE]; return float(np.mean(q)), float(np.std(q))
 
 
 def number_density(c: Crystal):
@@ -86,6 +92,6 @@ def number_density(c: Crystal):
 
 
 def summary():
-    print("增感染料 %.2f ± %.2f 个 / nm²" % dye_per_nm2())
+    print("增感染料 %.2f ± %.2f 个 / nm² (样品 200 的毫克数按分子量 %g 折合 %.2f)" % (*dye_per_nm2(), DYE_MW, np.mean([_per_nm2(D, t, mg / DYE_MW) for D, t, mg in GREEN_DYE])))
     for l in STACK: print(f"{l.name:6s} {l.um:5.2f} µm", "; ".join(f"{c.name} {c.D}×{c.t or '球'}: {number_density(c):.3f} 颗/µm², 覆盖 {number_density(c) * np.pi / 4 * c.D ** 2 * (np.exp(SIG_D ** 2) if c.t else 1):.2f} 层" for c in l.crystals))
     print("乳剂总厚 %.1f µm" % sum(l.um for l in STACK))
