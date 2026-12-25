@@ -9,6 +9,7 @@ from . import recipe as R
 
 HERE = Path(__file__).resolve().parent
 NC, NQ = 101, 2049
+NPSI, NDIR = 46, 160 * 16 * 2                      # 与 transport.c 的方向表一致
 EDGES = np.r_[np.arange(0, 60, .5), np.arange(60, 3000, 10.0), 3000.0]          # µm: 近处 0.5 (MTF), 远处 10 (光晕)
 D_ = ctypes.c_double; PD = np.ctypeslib.ndpointer(np.float64, flags="C"); PI = np.ctypeslib.ndpointer(np.int32, flags="C")
 
@@ -18,12 +19,18 @@ def lib():
     so = Path(tempfile.gettempdir()) / f"film800t_{os.getuid()}_{int((HERE / 'transport.c').stat().st_mtime)}.so"
     if not so.exists():
         tmp = so.with_suffix(f".{os.getpid()}"); subprocess.run(["gcc", "-O3", "-march=native", "-ffast-math", "-fno-finite-math-only", "-shared", "-fPIC", "-o", str(tmp), str(HERE / "transport.c"), "-lm"], check=True); os.replace(tmp, so)
-    L = ctypes.CDLL(str(so)); L.plate_table.argtypes = [D_] * 7 + [PD] * 4; L.plate_table.restype = None
-    L.trace.argtypes = [ctypes.c_int, PD, PD, PD, ctypes.c_int, PI] + [PD] * 8 + [ctypes.c_int, PI, PD, PD, PD, ctypes.c_int, D_, D_, D_, D_, D_, D_, ctypes.c_long, ctypes.c_uint64, ctypes.c_int, PD, PD, PD, PD]; return L
+    L = ctypes.CDLL(str(so)); L.plate_table.argtypes = [D_] * 7 + [PD] * 4; L.plate_table.restype = None; L.plate_cdf.argtypes = [D_] * 7 + [PD] * 2; L.plate_cdf.restype = None
+    L.trace.argtypes = [ctypes.c_int, PD, PD, PD, ctypes.c_int, PI] + [PD] * 7 + [ctypes.c_int, PI, PD, PD, PD, ctypes.c_int, D_, D_, D_, D_, D_, D_, ctypes.c_long, ctypes.c_uint64, ctypes.c_int, PD, PD, PD, PD]; return L
 
 
 def plate(D, t, nc, ng, lam, sig=R.SIG_D):
     o = [np.zeros(NC) for _ in range(4)]; lib().plate_table(D, sig, t, nc.real, nc.imag, ng, lam, *o); return dict(zip(("sca", "abs", "ext_optical", "g"), o))
+
+
+@lru_cache(512)
+def plate_dir(D, t, nc, ng, lam, sig=R.SIG_D):
+    """散射方向的累积分布表 (NPSI, NDIR) 与散射效率随 cosψ (NC 个等分点)"""
+    c, q = np.zeros((NPSI, NDIR)), np.zeros(NPSI); lib().plate_cdf(D, sig, t, nc.real, nc.imag, ng, lam, c, q); x = np.linspace(0, 1, NC); return c, np.interp(np.arccos(x), np.linspace(0, np.pi / 2, NPSI), q)
 
 
 def mie(x, m, nang=721):
@@ -75,6 +82,13 @@ def crystal_index(c, lam, a_dye):
     return complex(n, (lo + hi) / 2)
 
 
+def absorptance(t, nc, ng, lam):
+    """薄板的吸收随 cosψ (NC 个等分点, 两偏振平均): 1 − |T|² − |R|²"""
+    c = np.maximum(np.linspace(0, 1, NC), .1); s2 = 1 - c ** 2; k0 = 2 * np.pi / lam; kg = k0 * ng * c; kc = k0 * np.sqrt(nc ** 2 - ng ** 2 * s2 + 0j); e = np.exp(1j * kc * t); o = 0
+    for r in ((kc - kg) / (kc + kg), (nc ** 2 * kg - ng ** 2 * kc) / (nc ** 2 * kg + ng ** 2 * kc)): den = 1 - r ** 2 * e ** 2; o = o + .5 * np.maximum(0, 1 - abs((1 - r ** 2) * e / den) ** 2 - abs(r * (1 - e ** 2) / den) ** 2)
+    return o
+
+
 def filter_alpha(layer, lam):
     """溶解 / 微晶滤光染料 (1/µm)。黄滤光染料 [A]: 440 nm 处密度 0.75, 500 nm 以上透明; 只影响蓝光"""
     return .75 * np.log(10) / layer.um / (1 + np.exp((lam * 1000 - 490) / 9)) if layer.filter == "yellow" else 0.0
@@ -88,11 +102,11 @@ def trace(lam_nm, photons=1_000_000, seed=1, *, stack=R.STACK, base_um=R.BASE_UM
         for c in l.crystals:
             w, x = dye_cross_section(c.record, (shapes or {}).get(c.record)) if c.record else (np.array([0, 1e4]), np.zeros(2)); x = float(np.interp(lam_nm, w, x)) * dye_scale
             if c.t:
-                nc = crystal_index(c, lam, 2 * rho * x * R.DYE_ORIENT); q = plate(c.D, c.t, nc, ng, lam, sig); P.append((il, R.number_density(c) * np.exp(R.SIG_D ** 2 - sig ** 2), c.D, sig, c.t, nc.real, nc.imag, q["sca"] * scat, q["abs"], c))
+                nc = crystal_index(c, lam, 2 * rho * x * R.DYE_ORIENT); cdf, qs = plate_dir(c.D, c.t, nc, ng, lam, sig); P.append((il, R.number_density(c) * np.exp(R.SIG_D ** 2 - sig ** 2), c.D, sig, c.t, cdf.ravel(), qs * scat, absorptance(c.t, nc, ng, lam), c))
             else:
                 k = (6 / c.D * rho * x + R.alpha_intrinsic(lam, c.iodide)) * lam / (4 * np.pi); qs, qa, mu = sphere(c.D, complex(R.n_agbr(lam), k), ng, lam); a = R.number_density(c) * np.pi / 4 * c.D ** 2 / l.um; S.append((il, qs * a, qa * a, mu, c))
-    h = np.array([l.um for l in stack] + [base_um]); n = np.array([ng] * len(stack) + [n_base]); al = np.array([filter_alpha(l, lam) for l in stack] + [0.0]) + (0.0 if absorb is None else np.r_[absorb, 0.0]); f = lambda j: np.array([p[j] for p in P], float); nb = len(EDGES) - 1; H = np.zeros((len(P) + len(S), 2, nb + 1)); esc, ang = np.zeros(4), np.zeros(90)
-    lib().trace(len(h), h, n, al, len(P), np.array([p[0] for p in P], np.int32), *[f(j) for j in range(1, 7)], np.concatenate([p[7] for p in P]), np.concatenate([p[8] for p in P]), len(S), np.array([s[0] for s in S], np.int32), np.array([s[1] for s in S]), np.array([s[2] for s in S]), np.concatenate([s[3] for s in S]), NQ, lam, shrink, plate_rho, cos0, n_top, n_bot, photons, seed, nb, EDGES, H, esc, ang)
+    h = np.array([l.um for l in stack] + [base_um]); n = np.array([ng] * len(stack) + [n_base]); al = np.array([filter_alpha(l, lam) for l in stack] + [0.0]) + (0.0 if absorb is None else np.r_[absorb, 0.0]); f = lambda j: np.array([p[j] for p in P], float); cat = lambda v: np.concatenate(v) if v else np.zeros(1); nb = len(EDGES) - 1; H = np.zeros((len(P) + len(S), 2, nb + 1)); esc, ang = np.zeros(4), np.zeros(90)
+    lib().trace(len(h), h, n, al, len(P), np.array([p[0] for p in P], np.int32), *[f(j) for j in range(1, 5)], cat([p[5] for p in P]), cat([p[6] for p in P]), cat([p[7] for p in P]), len(S), np.array([s[0] for s in S], np.int32), np.array([s[1] for s in S]), np.array([s[2] for s in S]), cat([s[3] for s in S]), NQ, lam, shrink, plate_rho, cos0, n_top, n_bot, photons, seed, nb, EDGES, H, esc, ang)
     cs = [p[-1] for p in P] + [s[-1] for s in S]; return dict(lam=lam_nm, names=[c.name for c in cs], record=[c.record for c in cs], hist=H / photons, escape=esc / photons, angle=ang / photons)
 
 

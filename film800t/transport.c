@@ -15,14 +15,6 @@ typedef struct { uint64_t s[4]; } Rng;
 static inline uint64_t rotl(uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
 static inline double U(Rng *r) { uint64_t o = r->s[0] + r->s[3], t = r->s[1] << 17; r->s[2] ^= r->s[0]; r->s[3] ^= r->s[1]; r->s[1] ^= r->s[2]; r->s[0] ^= r->s[3]; r->s[2] ^= t; r->s[3] = rotl(r->s[3], 45); return ((o >> 11) + 0.5) * 0x1.0p-53; }
 static void seed(Rng *r, uint64_t x) { for (int i = 0; i < 4; i++) { x += 0x9e3779b97f4a7c15ULL; uint64_t z = x; z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL; z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL; r->s[i] = z ^ (z >> 31); } }
-static inline double gauss(Rng *r) { return sqrt(-2 * log(U(r))) * cos(2 * M_PI * U(r)); }
-
-/* 圆片衍射的环围能量 E(u) = 1 − J0² − J1², 反查 u */
-#define NE 40001
-#define DU 0.01
-static double Etab[NE]; static int have_E = 0;
-static void init_E(void) { if (have_E) return; for (int i = 0; i < NE; i++) { double u = i * DU, a = j0(u), b = j1(u); Etab[i] = 1 - a * a - b * b; if (i && Etab[i] < Etab[i - 1]) Etab[i] = Etab[i - 1]; } have_E = 1; }
-static inline double airy_u(double e) { int lo = 0, hi = NE - 1; if (e >= Etab[hi]) return 1e9; while (hi - lo > 1) { int m = (lo + hi) / 2; if (Etab[m] <= e) lo = m; else hi = m; } double d = Etab[hi] - Etab[lo]; return (lo + (d > 0 ? (e - Etab[lo]) / d : 0)) * DU; }
 
 typedef struct { cd a, b, kc, T, R; double ex, ez, k; } Slab;      /* 片内前向 / 背向波振幅, 片内 z 波数, 透射 / 反射振幅, 片内电场方向 */
 static Slab slab(double cosp, cd nc, double ng, double lam, double t, int pol) {
@@ -51,7 +43,24 @@ void plate_table(double D, double sig, double t, double nr, double ni, double ng
                 double o = pre * A * A * sum * (M_PI / nt) * (2 * M_PI / np) / A; Qs[i] += .5 * w5[d] / W * o / c; gcos[i] += .5 * w5[d] / W * o / c * (sum > 0 ? sg / sum : 0); } }
         gcos[i] /= fmax(Qs[i], 1e-30); } }
 
-typedef struct { int layer; double N, D, sig, t, nr, ni; const double *Qs, *Qa; } Plate;
+/* 散射方向的累积分布: 入射角 ψ 取 NPSI 个节点 (0–90°), 每个节点对 "切向动量改变量" (q, φ) 与出射侧 (前 / 后) 建表; q 相对镜面 / 直射方向,
+ * 所以节点之间可以按概率取近邻而不改变主瓣位置。两个偏振、7 个直径加权。同时给出散射效率 Qs[NPSI] (÷ 圆片投影面积)。 */
+#define NPSI 46
+#define NQB 160
+#define NPH 16
+static double qedge(int i) { double x = (double)i / NQB; return 2.0 * x * x * (0.25 + 0.75 * x); }
+void plate_cdf(double D, double sig, double t, double nr, double ni, double ng, double lam, double *cdf, double *Qs) {
+    cd nc = nr + I * ni, eps = nc * nc - ng * ng; double k0 = 2 * M_PI / lam, k = k0 * ng, pre = creal(eps * conj(eps)) * pow(k0, 4) / (16 * M_PI * M_PI), med = D * exp(-sig * sig / 2) * exp(2 * sig * sig), W = 0, WA = 0, w[7], R[7], *air = malloc(sizeof(double) * NQB * 4);
+    for (int d = 0; d < 7; d++) { double z = -2.1 + .7 * d; w[d] = exp(-z * z / 2); R[d] = med * exp(sig * z) / 2; W += w[d]; }
+    for (int d = 0; d < 7; d++) WA += w[d] / W;                                                      /* 直径已按面积加权 */
+    for (int i = 0; i < NQB; i++) for (int s = 0; s < 4; s++) { double q0 = qedge(i), q1 = qedge(i + 1), q = sqrt(q0 * q0 + (s + .5) / 4 * (q1 * q1 - q0 * q0)), v = 0; for (int d = 0; d < 7; d++) { double u = q * k * R[d], ai = u < 1e-6 ? 1 : 2 * j1(u) / u; v += w[d] / W * M_PI * R[d] * R[d] * ai * ai; } air[i * 4 + s] = v; }
+    for (int n = 0; n < NPSI; n++) { double psi = M_PI / 2 * n / (NPSI - 1), c = fmax(cos(psi), .05), si = sqrt(1 - c * c), sum = 0, *C = cdf + (size_t)n * NQB * NPH * 2; Slab S[2] = {slab(c, nc, ng, lam, t, 0), slab(c, nc, ng, lam, t, 1)};
+        for (int i = 0; i < NQB; i++) { double q0 = qedge(i), q1 = qedge(i + 1), da = (q1 * q1 - q0 * q0) / 2 * (M_PI / NPH) / 4;
+            for (int b = 0; b < NPH; b++) for (int g = 0; g < 2; g++) { double v = 0; for (int s = 0; s < 4; s++) { double q = sqrt(q0 * q0 + (s + .5) / 4 * (q1 * q1 - q0 * q0)), ph = M_PI * (b + (s % 2 ? .25 : .75)) / NPH, sx = si + q * cos(ph), sy = q * sin(ph), m = sx * sx + sy * sy; if (m >= 1) continue; double cz = sqrt(1 - m), sz = g ? -cz : cz; v += .5 * (field2(&S[0], t, 0, sx, sy, sz) + field2(&S[1], t, 1, sx, sy, sz)) * air[i * 4 + s] / fmax(cz, .03) * da; } sum += v; C[(i * NPH + b) * 2 + g] = sum; } }
+        Qs[n] = 2 * pre * sum / c; for (int i = 0; i < NQB * NPH * 2; i++) C[i] /= sum; }
+    free(air); }
+
+typedef struct { int layer; double N, D, sig, t; const double *Qs, *Qa, *cdf; } Plate;
 
 static double fresnel(double c, double n1, double n2, double *ct) { double s2 = (n1 / n2) * (n1 / n2) * (1 - c * c); if (s2 >= 1) { *ct = 0; return 1; } *ct = sqrt(1 - s2); double rs = (n1 * c - n2 * *ct) / (n1 * c + n2 * *ct), rp = (n2 * c - n1 * *ct) / (n2 * c + n1 * *ct); return .5 * (rs * rs + rp * rp); }
 static inline double lut(const double *q, double c) { double x = c * (NC - 1); int i = (int)x; if (i >= NC - 1) return q[NC - 1]; return q[i] + (x - i) * (q[i + 1] - q[i]); }
@@ -61,10 +70,10 @@ static void rotate(double *d, double ct, double ph) { double st = sqrt(fmax(0, 1
 /* 返回 0。hist: [类型][直接 0 / 返回 1][nb + 1 (溢出)] 的吸收光子数; 类型 = 平板 np 种, 然后球形 ns 种。
  * esc: 顶面逸出 / 背面逸出 / 溶解染料吸收 / 未完成; ang: 首次到达片基背面的角度分布 (90 格, 片基内);
  * plate_rho: 相机压片板的漫反射率 (0 = 黑)。ntop / nbot: 片子上、下方介质的折射率 (空气 1; 浸液测量用匹配值)。sph_*: [球形种类]; sph_mu: 逆分布表 [ns][nq]。 */
-int trace(int nl, const double *h, const double *n, const double *alpha, int np, const int *pl, const double *pN, const double *pD, const double *psig, const double *pt, const double *pnr, const double *pni, const double *pQs, const double *pQa,
+int trace(int nl, const double *h, const double *n, const double *alpha, int np, const int *pl, const double *pN, const double *pD, const double *psig, const double *pt, const double *pcdf, const double *pQs, const double *pQa,
           int ns, const int *sl, const double *sph_s, const double *sph_a, const double *sph_mu, int nq, double lam, double shrink, double plate_rho, double cos0, double ntop, double nbot, long nphot, uint64_t sd, int nb, const double *edges, double *hist, double *esc, double *ang) {
-    init_E(); Rng r; seed(&r, sd); Plate *P = malloc(sizeof(Plate) * (np + 1)); double *z = malloc(sizeof(double) * (nl + 1)), *ext = calloc((size_t)(np + 1) * NC, sizeof(double)), *tot = calloc((size_t)nl * NC, sizeof(double)), *mx = calloc(np + 1, sizeof(double)); z[0] = 0; for (int i = 0; i < nl; i++) z[i + 1] = z[i] + h[i];
-    for (int j = 0; j < np; j++) P[j] = (Plate){pl[j], pN[j], pD[j], psig[j], pt[j], pnr[j], pni[j], pQs + j * NC, pQa + j * NC};
+    Rng r; seed(&r, sd); Plate *P = malloc(sizeof(Plate) * (np + 1)); double *z = malloc(sizeof(double) * (nl + 1)), *ext = calloc((size_t)(np + 1) * NC, sizeof(double)), *tot = calloc((size_t)nl * NC, sizeof(double)), *mx = calloc(np + 1, sizeof(double)); z[0] = 0; for (int i = 0; i < nl; i++) z[i + 1] = z[i] + h[i];
+    for (int j = 0; j < np; j++) P[j] = (Plate){pl[j], pN[j], pD[j], psig[j], pt[j], pQs + j * NC, pQa + j * NC, pcdf + (size_t)j * NPSI * NQB * NPH * 2};
     for (int j = 0; j < np; j++) for (int i = 0; i < NC; i++) { double c = (double)i / (NC - 1), v = geom(&P[j], c) * (P[j].Qs[i] + P[j].Qa[i]); if (v > mx[j]) mx[j] = v; }
     for (int j = 0; j < np; j++) { double A = M_PI / 4 * P[j].D * P[j].D * exp(P[j].sig * P[j].sig); for (int i = 0; i < NC; i++) { double mu = (double)i / (NC - 1), st = sqrt(1 - mu * mu), s = 0; int nw = 64, na = 24; for (int a = 0; a < nw; a++) { double cw = (a + .5) / nw, tb = sqrt(1 - cw * cw) / cw / shrink, cb = 1 / sqrt(1 + tb * tb), sb = tb * cb; for (int b = 0; b < na; b++) { double c = fabs(mu * cb + st * sb * cos(2 * M_PI * (b + .5) / na)); s += geom(&P[j], c) * (lut(P[j].Qs, c) + lut(P[j].Qa, c)); } } ext[j * NC + i] = P[j].N / h[P[j].layer] * A * s / (nw * na); tot[P[j].layer * NC + i] += ext[j * NC + i]; } }
     for (int l = 0; l < nl; l++) for (int i = 0; i < NC; i++) tot[l * NC + i] += alpha[l];
@@ -77,7 +86,7 @@ int trace(int nl, const double *h, const double *n, const double *alpha, int np,
             if (dc >= db) {                                                   /* 到层边界 */
                 x[0] += d[0] * db; x[1] += d[1] * db; zz = bz; tau -= db * sg; if (tau < 0) tau = 0; int m = d[2] > 0 ? l + 1 : l - 1; double n1 = n[l], n2 = m < 0 ? ntop : m >= nl ? nbot : n[m], ct = mu, R = n1 == n2 ? 0 : fresnel(mu, n1, n2, &ct);
                 if (m >= nl && first) { int b = (int)(acos(mu) * 180 / M_PI); ang[b > 89 ? 89 : b]++; first = 0; }
-                if (n1 == n2) { l = m; continue; }
+                if (n1 == n2 && m >= 0 && m < nl) { l = m; continue; }
                 if (U(&r) < R) { d[2] = -d[2]; if (m >= nl) ret = 1; continue; }
                 if (m >= 0 && m < nl) { double s = n1 / n2; d[0] *= s; d[1] *= s; d[2] = d[2] > 0 ? ct : -ct; l = m; continue; }
                 if (m >= nl && plate_rho > 0 && U(&r) < plate_rho) {           /* 穿出片基, 被压片板漫反射, 再折射进来 (间隙忽略; 界面反射后留在片外的部分重复碰板) */
@@ -95,11 +104,11 @@ int trace(int nl, const double *h, const double *n, const double *alpha, int np,
                 for (;;) { double cw = U(&r), tb = sqrt(1 - cw * cw) / cw / shrink, cb = 1 / sqrt(1 + tb * tb), sb = tb * cb, a = 2 * M_PI * U(&r); N[0] = sb * cos(a); N[1] = sb * sin(a); N[2] = cb; cs = d[0] * N[0] + d[1] * N[1] + d[2] * N[2]; c = fabs(cs); if (U(&r) * mx[hit] < geom(p, c) * (lut(p->Qs, c) + lut(p->Qa, c))) break; }
                 double qa = lut(p->Qa, c), qs = lut(p->Qs, c); if (U(&r) * (qa + qs) < qa) absorbed = 1;
                 else {
-                    if (cs < 0) { N[0] = -N[0]; N[1] = -N[1]; N[2] = -N[2]; } double cc = fmax(c, .1), si = sqrt(1 - cc * cc), X[3], Y[3], s0 = sqrt(fmax(0, 1 - c * c));
+                    if (cs < 0) { N[0] = -N[0]; N[1] = -N[1]; N[2] = -N[2]; } double si, X[3], Y[3], s0 = sqrt(fmax(0, 1 - c * c));
                     if (s0 > 1e-6) for (int i = 0; i < 3; i++) X[i] = (d[i] - c * N[i]) / s0; else { double t0 = fabs(N[2]) < .9 ? 1 : 0; X[0] = t0 ? 0 : 1; X[1] = 0; X[2] = t0 ? 1 : 0; double o = X[0] * N[0] + X[2] * N[2]; for (int i = 0; i < 3; i++) X[i] -= o * N[i]; double m = sqrt(X[0] * X[0] + X[1] * X[1] + X[2] * X[2]); for (int i = 0; i < 3; i++) X[i] /= m; double ph = 2 * M_PI * U(&r), V[3] = {N[1] * X[2] - N[2] * X[1], N[2] * X[0] - N[0] * X[2], N[0] * X[1] - N[1] * X[0]}; for (int i = 0; i < 3; i++) X[i] = X[i] * cos(ph) + V[i] * sin(ph); }
                     Y[0] = N[1] * X[2] - N[2] * X[1]; Y[1] = N[2] * X[0] - N[0] * X[2]; Y[2] = N[0] * X[1] - N[1] * X[0];
-                    int pol = U(&r) < .5; Slab s = slab(cc, p->nr + I * p->ni, n[l], lam, p->t, pol); double R = .5 * p->D * exp(1.5 * p->sig * p->sig + p->sig * gauss(&r)), am = cabs(s.a) + cabs(s.b), wm = am * am * p->t * p->t / .1, sx, sy, sz; wm *= 1.02;
-                    for (int it = 0;; it++) { double u = airy_u(U(&r)); if (u > 1e8) continue; double q = u / R / s.k, ph = 2 * M_PI * U(&r); sx = si + q * cos(ph); sy = q * sin(ph); double m = sx * sx + sy * sy; if (m >= 1) continue; double cz = sqrt(1 - m); sz = U(&r) < .5 ? cz : -cz; if (U(&r) * wm < field2(&s, p->t, pol, sx, sy, sz) / fmax(cz, .1) || it > 100000) break; }
+                    double pn = acos(fmin(c, 1)) / (M_PI / 2) * (NPSI - 1), sx = 0, sy = 0, sz = 1; int nd = (int)pn; if (nd < NPSI - 1 && U(&r) < pn - nd) nd++; const double *C = p->cdf + (size_t)nd * NQB * NPH * 2; si = s0;
+                    for (int it = 0; it < 1000; it++) { double e = U(&r); int lo = -1, hi = NQB * NPH * 2 - 1; while (hi - lo > 1) { int m = (lo + hi) / 2; if (C[m] < e) lo = m; else hi = m; } int g = hi & 1, b = (hi >> 1) % NPH, i = (hi >> 1) / NPH; double q0 = qedge(i), q1 = qedge(i + 1), q = sqrt(q0 * q0 + U(&r) * (q1 * q1 - q0 * q0)), ph = M_PI * (b + U(&r)) / NPH; if (U(&r) < .5) ph = -ph; sx = si + q * cos(ph); sy = q * sin(ph); double m = sx * sx + sy * sy; if (m < 1) { sz = g ? -sqrt(1 - m) : sqrt(1 - m); break; } sx = si; sy = 0; sz = c; }
                     for (int i = 0; i < 3; i++) { d[i] = sx * X[i] + sy * Y[i] + sz * N[i]; }
                     double m = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]); for (int i = 0; i < 3; i++) d[i] /= m; } }
             if (absorbed) { double rr = sqrt(x[0] * x[0] + x[1] * x[1]); int lo = 0, hi = nb; if (rr >= edges[nb]) lo = nb; else while (hi - lo > 1) { int m = (lo + hi) / 2; if (edges[m] <= rr) lo = m; else hi = m; } hist[(size_t)(col * 2 + ret) * (nb + 1) + lo]++; break; } } }
