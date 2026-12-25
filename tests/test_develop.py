@@ -71,6 +71,15 @@ def test_ev_brightens_and_over_does_not(tmp_path):
     assert c1 > c0 + 30 and abs(c2 - c0) < 8
 
 
+def test_lamp_names(capsys):
+    """--illuminant: CIE 荧光灯 / LED 名字可用, 不认识的名字给出可选项而不是 KeyError。"""
+    from filmlab.__main__ import _illuminant, main
+    for n in ("T", "BB4000", "D55", "FL2", "FL11", "LED-B3", "HP1"):
+        assert _illuminant(n) == n
+    with pytest.raises(SystemExit, match="未知光源 'TL84'.*FL11"):
+        main(["x.jpg", "--illuminant", "TL84"])
+
+
 def test_command_line(tmp_path, capsys):
     from filmlab.__main__ import main
     out = tmp_path / "o.png"

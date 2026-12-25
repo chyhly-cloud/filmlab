@@ -26,7 +26,7 @@ def _parser():
     g.add_argument("--over", type=float, default=0.0, help="整卷多曝光的档数, 冲印店印回正常亮度 (底片更厚; 只对负片有意义)")
     g.add_argument("--exposure", choices=["meter", "photo"],
                    help="meter = 中央重点测光 (RAW 默认); photo = 照片自己的曝光 (JPEG 等默认)")
-    g.add_argument("--illuminant", help="拍摄现场光源, 例: D55 / D65 / T / BB4000 (默认自动)")
+    g.add_argument("--illuminant", help="拍摄现场光源 (默认自动), 例: D55 日光 / T 钨丝灯 / BB4000 黑体 / FL2 冷白荧光灯 / FL11 三基色荧光灯 / LED-B3 白光 LED / HP1 钠灯")
     g.add_argument("--no-camera", action="store_true", help="RAW: 不做相机光谱修正 (默认在人造光下做: 实测敏感度, 没有就由 RAW 的颜色矩阵推算)")
     g.add_argument("--format", default="35mm", help="画幅: " + " / ".join(FILM_FORMATS) + ", 或底片长边 mm")
     g = ap.add_argument_group("冲洗与印放")
@@ -46,6 +46,17 @@ def _parser():
     g.add_argument("--wb", default="daylight", choices=["daylight", "camera", "auto"], help="(--generation) RAW 白平衡")
     ap.add_argument("--list", action="store_true", help="列出配方、工艺与胶片")
     return ap
+
+
+def _illuminant(s):
+    """光源名 → 原样返回; 不认识的名字给出可选项。"""
+    import colour
+    from . import spectral
+    try:
+        spectral.illuminant(s)
+    except (KeyError, ValueError):
+        raise SystemExit(f"未知光源 {s!r}; 可选 T, BB<色温>, {', '.join(colour.SDS_ILLUMINANTS)}")
+    return s
 
 
 def _format(s):
@@ -105,6 +116,8 @@ def _photo(a):
 
 def main(argv=None):
     a = _parser().parse_args(argv)
+    if a.illuminant is not None:
+        _illuminant(a.illuminant)
     if a.list or not a.photo:
         print("配方:", *RECIPES, sep="\n  ")
         print("冲洗工艺:", *[f"{k}  {v.note}" for k, v in PROCESSES.items()], sep="\n  ")
