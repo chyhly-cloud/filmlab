@@ -30,11 +30,11 @@ def timing(eng, cast, const, K=0.0):
     return replace(t0, K=np.asarray(t0.K, float) + K, M=(np.asarray(off) + [x[0], 0.0, x[1]], r))
 
 
-def load(d, sid):
+def load(d, sid, gen="t46_base"):
     """→ 5×5 平滑后抽样的 Dn、真实 Lab、胶片曝光色相 / 彩度、灯旁掩码; 以及 24 px 格子。"""
     from scipy.ndimage import uniform_filter, distance_transform_edt
     import oracle_timing as ot
-    z = np.load(glob.glob(f"{d}/{sid}_t46_base*.npz")[0])
+    z = np.load(glob.glob(f"{d}/{sid}_{gen}*.npz")[0])
     Dn, real, core = z["Dn"], z["real"], z["core"]
     if Dn.ndim == 2: Dn = Dn.reshape(*real.shape)
     ok = np.isfinite(real).all(-1); f = lambda a: np.stack([uniform_filter(np.nan_to_num(a[..., c].astype(float)), 5) for c in range(3)], -1)
