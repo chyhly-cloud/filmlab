@@ -57,12 +57,12 @@ class Chart:
         rec = {c.name: "RGB".index(c.record) for _, c in film.classes}; lg = self.V[keep] + .30103 * np.arange(-1, frames - 1)[:, None]; H = {n: E[n][keep] * 10.0 ** (lg + off[rec[n]]) for n in E}; D = V.density(V.develop(film, film.silver(H), k, process)); dark = V.density(V.develop(film, film.silver({n: np.full(1, 1e-9) for n in E}), k, process))[0]
         return c41.status_m(eng, (D - dark).reshape(-1, 3), "CD-4").reshape(D.shape)
 
-    def match(self, E, film, k, process, eng):
+    def match(self, E, film, k, process, eng, p0=None):
         """灰格: 三层各自的 log 曝光零点 + 每通道的密度倍数 (相机读数 ÷ Status M) + 每帧每通道的灰雾差 → 残差最小"""
         Y = self.D[:, self.grey]
         def res(p):
             M = self.negative(E, film, k, process, eng, p[:3], self.grey) * p[3:6]; r = Y - M; return np.arcsinh((r - np.median(r, 1, keepdims=True)) / .03).ravel()
-        f = min((least_squares(res, np.r_[[o] * 3, 1, 1, 1], x_scale=np.r_[[.1] * 3, [.1] * 3], diff_step=1e-3, loss="linear") for o in (-1.2, -.6, 0.)), key=lambda f: f.cost); return f.x, float(np.sqrt(np.mean((np.sinh(f.fun) * .03) ** 2)))
+        f = min((least_squares(res, x0, x_scale=np.r_[[.1] * 3, [.1] * 3], diff_step=1e-3, loss="linear") for x0 in ([p0] if p0 is not None else [np.r_[[o] * 3, 1, 1, 1] for o in (-1.2, -.6, 0.)])), key=lambda f: f.cost); return f.x, float(np.sqrt(np.mean((np.sinh(f.fun) * .03) ** 2)))
 
 
 def one(a):
