@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>胶片冲印台</title>
+<meta name="claude:search" content="A film simulation tool that runs in the browser. Open a photo, pick a film stock, and adjust exposure, push processing, grain amount, grain size and film format live. The picture fills the page on a neutral grey ground with a row of film canisters under it. Also known as a film emulator, film look or darkroom app, in Chinese.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#c9c9c7,#2b2b2a);--panel:light-dark(#f4f4f2,#1d1d1c);--ink:light-dark(#161615,#efefec);--soft:light-dark(#5b5b57,#a9a9a4);--line:light-dark(#d3d3cf,#3a3a38);--hot:light-dark(#c4281b,#f0584a)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Noto Sans SC",system-ui,sans-serif;display:grid;grid-template:minmax(0,1fr) auto/minmax(0,1fr) 340px;grid-template-areas:"stage side" "films side"}
+#stage{grid-area:stage;position:relative;display:grid;place-items:center;overflow:hidden;padding:20px}
+#stage.zoom{display:block;overflow:auto;padding:0}
+canvas{display:block;max-width:100%;max-height:100%;box-shadow:0 2px 18px #0004}
+#stage.zoom canvas{max-width:none;max-height:none;box-shadow:none}
+#stage.drop{outline:3px solid var(--hot);outline-offset:-8px}
+#orig{position:absolute;pointer-events:none;object-fit:fill}
+#note{position:absolute;left:20px;top:14px;margin:0;padding:3px 10px;background:var(--panel);font-size:14px;border-radius:3px;max-width:calc(100% - 40px)}#note:empty{display:none}
+#films{grid-area:films;display:flex;gap:6px;overflow-x:auto;padding:0 20px 16px;scroll-snap-type:x proximity}
+#films button{flex:none;width:92px;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:center;scroll-snap-align:center;cursor:pointer}
+.can{display:block;height:74px;margin:8px auto 6px;width:52px;position:relative;border-radius:4px;background:linear-gradient(90deg,#0005,#fff3 28%,#0000 55%,#0006),linear-gradient(var(--a) 0 62%,var(--b) 62%)}
+.can::before{content:"";position:absolute;left:18px;top:-8px;width:16px;height:9px;background:linear-gradient(90deg,#111,#666 40%,#111);border-radius:2px 2px 0 0}
+.can::after{content:attr(data-i);position:absolute;inset:14px 0 auto;font-weight:700;font-size:17px;color:var(--c)}
+#films span.n{display:block;font-size:13px;line-height:1.25;min-height:2.5em;color:var(--soft)}
+#films [aria-pressed=true] .n{color:var(--ink);font-weight:700}#films [aria-pressed=true] .can{outline:3px solid var(--hot);outline-offset:3px}
+aside{grid-area:side;background:var(--panel);padding:20px;overflow-y:auto;display:flex;flex-direction:column;gap:18px}
+h1{font-size:32px;line-height:1.05;margin:0;font-weight:700}
+.row{display:flex;gap:8px;flex-wrap:wrap}
+.btn{flex:1;min-height:44px;padding:0 14px;border:1px solid var(--ink);background:none;color:inherit;font:500 16px/1.2 inherit;font-family:inherit;border-radius:4px;cursor:pointer;display:grid;place-items:center;text-align:center;white-space:nowrap}
+.btn.main{background:var(--ink);color:var(--panel)}.btn[aria-pressed=true]{background:var(--ink);color:var(--panel)}.btn:disabled{opacity:.45}
+label.f{display:grid;grid-template-columns:1fr auto;gap:0 10px;font-size:15px}label.f output{font-variant-numeric:tabular-nums;font-weight:500}label.f small{grid-column:1/-1;font-size:13px;color:var(--soft);line-height:1.4}
+input[type=range]{grid-column:1/-1;width:100%;height:32px;margin:0;appearance:none;background:none;cursor:pointer}
+input[type=range]::-webkit-slider-runnable-track{height:3px;background:var(--soft)}input[type=range]::-moz-range-track{height:3px;background:var(--soft)}
+input[type=range]::-webkit-slider-thumb{appearance:none;width:22px;height:22px;margin-top:-10px;border-radius:50%;background:var(--ink);border:3px solid var(--panel);box-shadow:0 0 0 1px var(--ink)}
+input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;background:var(--ink);border:3px solid var(--panel)}
+select{font:16px/1.2 inherit;font-family:inherit;min-height:44px;width:100%;padding:0 10px;color:inherit;background:var(--panel);border:1px solid var(--soft);border-radius:4px;grid-column:1/-1;margin-top:4px}
+:focus-visible{outline:3px solid var(--hot);outline-offset:2px}
+.hint{margin:0;font-size:13px;color:var(--soft)}
+#save{position:fixed;inset:0;border:0;padding:16px;max-width:none;max-height:none;width:100%;height:100%;background:var(--bg);color:var(--ink)}#save[open]{display:grid;grid-template-rows:minmax(0,1fr) auto;gap:12px;place-items:center}#save img{max-width:100%;max-height:100%}
+@media(max-width:860px){html,body{height:auto}body{display:block}#stage{height:min(62vh,var(--sh,75vw));padding:0;position:sticky;top:0;z-index:2;background:var(--bg)}#films{padding:4px 12px 12px;background:var(--panel)}#films button{width:80px}aside{padding:12px 16px 40px;overflow:visible}h1{font-size:24px;order:9}.hint.l{order:10}}
+</style></head><body>
+<main id="stage"><canvas id="c" aria-label="冲印出来的照片"></canvas><p id="note" role="status">正在装片</p></main>
+<nav id="films" aria-label="胶片"></nav>
+<aside>
+<h1>胶片冲印台</h1>
+<input type="file" id="file" accept="image/*" hidden>
+<div class="row"><button class="btn main" id="open">打开照片</button><button class="btn" id="exp">导出成片</button></div>
+<div class="row"><button class="btn" id="cmp">按住看原片</button><button class="btn" id="zoom" aria-pressed="false">放大到 100%</button></div>
+<label class="f">曝光<output id="o-ev"></output><input type="range" id="ev" min="-3" max="3" step="0.1" value="0"><small>按快门时多给或少给的光。成片跟着变亮变暗。</small></label>
+<label class="f" id="w-over">底片过曝<output id="o-over"></output><input type="range" id="over" min="-2" max="3" step="0.1" value="0"><small id="t-over">拍厚或拍薄底片，冲印店再印回正常亮度。暗部层次和颗粒会变。</small></label>
+<label class="f">颗粒量<output id="o-grain"></output><input type="range" id="grain" min="0" max="2" step="0.05" value="1"><small>1 是这种胶片按乳剂推算的颗粒。</small></label>
+<label class="f">颗粒粗细<output id="o-k"></output><input type="range" id="k" min="0.5" max="3" step="0.05" value="1"><small>同一胶片换成更细或更粗的晶体。</small></label>
+<label class="f">推冲<select id="push"><option value="0">标准冲洗</option><option value="1">推 1 档</option><option value="2">推 2 档</option></select></label>
+<label class="f">画幅<select id="format"></select></label>
+<label class="f">现场光线<select id="light"><option value="auto">自动判断</option><option value="day">日光</option><option value="tungsten">灯光</option></select></label>
+<div class="row"><button class="btn" id="reset">全部还原</button></div>
+<p class="hint l" id="info"></p>
+<p class="hint l">照片只在这台设备上处理，不会上传。画面由实测和公开的胶片数据逐级算出：曝光、片基光晕、显影、颗粒、扫描、冲印。开场的街景是程序画的示例。</p>
+</aside>
+<dialog id="save"><img alt="导出的成片"><div class="row"><p class="hint">长按或右键图片可以保存。</p><button class="btn" id="close">关闭</button></div></dialog>
+<script src="engine.js"></script>
+<script>
+{
+const $ = i => document.getElementById(i), cv = $("c"), stage = $("stage"), note = t => { $("note").textContent = t || ""; };
+const CAN = { cinestill_800t: ["#c8d0d2", "#c22d22", "#1a1a1a", "800"], kodak_portra_400: ["#7d5f9b", "#e9c9b2", "#fff", "400"], kodak_portra_160: ["#a7a3c4", "#e9d6b8", "#1a1a1a", "160"], kodak_ektar_100: ["#d8431f", "#f1b51c", "#fff", "100"], kodak_gold_200: ["#f0ad12", "#c3261b", "#1a1a1a", "200"], kodak_ultramax_400: ["#23509a", "#f0b312", "#fff", "400"], fujifilm_pro_400h: ["#dfe6df", "#3f8f5c", "#1a1a1a", "400"], fujifilm_c200: ["#2f9150", "#f4f4f0", "#fff", "200"], fujifilm_velvia_100: ["#2a6c44", "#c23a7b", "#fff", "100"], fujifilm_provia_100f: ["#2c5da8", "#e8e8e4", "#fff", "100"], kodak_ektachrome_100: ["#1f3f8e", "#6fb7d8", "#fff", "100"], kodak_trix_400: ["#e7b21a", "#2f7a3b", "#1a1a1a", "400"], kodak_tmax_100: ["#e7b21a", "#1c1c1c", "#1a1a1a", "100"], ilford_hp5_plus: ["#e9e9e5", "#2d7f49", "#1a1a1a", "400"], fuji_acros_100: ["#e4e4e0", "#2b2b2b", "#1a1a1a", "100"], "kodak_trix_400@rodinal": ["#e7b21a", "#7b4b2a", "#1a1a1a", "400"] };
+const FMT = { half: "半格", "35mm": "35 毫米", "645": "6×4.5 中画幅", "6x6": "6×6 中画幅", "67": "6×7 中画幅", "6x7": "6×7 中画幅", "4x5": "4×5 大画幅", "110": "110" }, KEY = "filmlab-rt";
+const DEF = { ev: 0, over: 0, push: 0, k: 1, grain: 1, format: "35mm", light: "auto" }; let E, C, cur = null, src = null, par = { ...DEF }, film = "kodak_portra_400", busy = 0, raf = 0; const data = {};
+try { const s = JSON.parse(localStorage.getItem(KEY)); if (s) { par = { ...DEF, ...s.par }; film = s.film; } } catch (e) { }
+const keep = () => { try { localStorage.setItem(KEY, JSON.stringify({ par, film })); } catch (e) { } };
+const sgn = v => (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v).toFixed(1) + " 档";
+function show() { for (const k of ["ev", "over", "grain", "k", "push", "format", "light"]) $(k).value = par[k]; $("o-ev").textContent = sgn(par.ev); $("o-over").textContent = sgn(par.over); $("o-grain").textContent = (+par.grain).toFixed(2); $("o-k").textContent = "× " + (+par.k).toFixed(2);
+  const pos = cur && cur.kind === "positive"; $("t-over").textContent = pos ? "反转片没有冲印店校正，这一项和曝光相同。" : "拍厚或拍薄底片，冲印店再印回正常亮度。暗部层次和颗粒会变。";
+  document.querySelectorAll("#films button").forEach(b => b.setAttribute("aria-pressed", b.dataset.k === film));
+  if (E && E.px) $("info").textContent = [`${E.w} × ${E.h} 像素，每像素对应胶片上 ${E.pxum.toFixed(1)} 微米`, E.lum === null ? "照片没有曝光信息，按胶片的平衡光源处理" : `现场约 ${E.lum < 10 ? E.lum.toFixed(1) : Math.round(E.lum)} 坎德拉/平方米，${E.day ? "按日光处理" : "按灯光亮度重建光源"}`, E.lamps ? `重建了 ${E.lamps} 处过曝的光源` : ""].filter(Boolean).join("。") + "。"; }
+const wait = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
+function size() { if (stage.classList.contains("zoom")) return Math.min(3000, Math.max(src.im.width, src.im.height)); const r = stage.getBoundingClientRect(), p = innerWidth > 860 ? 40 : 0, a = src.im.width / src.im.height, w = Math.min(r.width - p, (r.height - p) * a), l = Math.max(w, w / a) * Math.min(devicePixelRatio || 1, 3); return Math.round(Math.min(Math.max(l, 700), 2200)); }
+async function redo() { if (!src || !cur) return; stage.style.setProperty("--sh", 100 * src.im.height / src.im.width + "vw"); note("正在冲印"); await wait(); try { E.photo(src.im, src.ex, size()); note(""); fit(); show(); } catch (e) { note("冲印失败：" + e.message); } }
+function fit() { const z = stage.classList.contains("zoom"), d = devicePixelRatio || 1; cv.style.width = z ? cv.width / d + "px" : ""; cv.style.height = z ? cv.height / d + "px" : "";
+  if (!z) { const r = stage.getBoundingClientRect(), p = innerWidth > 860 ? 40 : 0, s = Math.min((r.width - p) / cv.width, (r.height - p) / cv.height); cv.style.width = cv.width * s + "px"; cv.style.height = cv.height * s + "px"; } }
+async function load(k) { const f = C.films.find(f => f.key === k) || C.films[0]; if (!data[f.key]) { const r = await fetch("data/" + f.file); if (!r.ok) throw new Error("胶片数据没有取到"); data[f.key] = await r.json(); } return data[f.key]; }
+async function pick(k) { const t = ++busy; film = k; show(); note("正在装片"); try { const d = await load(k); if (t !== busy) return; note("正在冲印"); await wait(); cur = d; E.film(d); note(""); } catch (e) { note("换胶片失败：" + e.message); } show(); keep(); }
+function set(p, slow) { par = { ...par, ...p }; show(); keep(); if (!E || !cur) return; cancelAnimationFrame(raf); raf = requestAnimationFrame(() => { E.update({ ...par, push: +par.push }); show(); }); }
+async function open(blob, name) { note("正在读照片"); await wait(); try { const buf = await blob.arrayBuffer(); src = { im: await FilmEngine.decode(blob), ex: FilmEngine.exif(buf), name: (name || "photo").replace(/\.[^.]*$/, "") }; await redo(); } catch (e) { note("这个文件打不开。请换 JPEG、PNG 或手机相册里的照片。"); } }
+
+/* 示例: 程序画的夜晚街角 (不用任何人的照片) */
+function sample() { const c = document.createElement("canvas"), W = c.width = 1500, H = c.height = 1000, x = c.getContext("2d"), G = (a, b, d, e, s) => { const g = x.createLinearGradient(a, b, d, e); s.forEach(([p, q]) => g.addColorStop(p, q)); return g; }, R = (f, a, b, w, h) => { x.fillStyle = f; x.fillRect(a, b, w, h); }; let s = 5; const r = () => (s = s * 16807 % 2147483647) / 2147483647;
+  const glow = (a, b, q, col, al) => { const g = x.createRadialGradient(a, b, 0, a, b, q); g.addColorStop(0, `rgba(${col},${al})`); g.addColorStop(.35, `rgba(${col},${al * .35})`); g.addColorStop(1, `rgba(${col},0)`); x.fillStyle = g; x.fillRect(a - q, b - q, 2 * q, 2 * q); };
+  R(G(0, 0, 0, 640, [[0, "#14203a"], [.6, "#33507a"], [1, "#a8766a"]]), 0, 0, W, H); for (const [a, w, h, q] of [[0, 170, 300, "#1b2438"], [150, 120, 400, "#18202f"], [980, 210, 360, "#1a2336"], [1180, 330, 460, "#141a28"]]) { R(q, a, 660 - h, w, h); for (let i = 0; i < w * h / 2600; i++) if (r() < .45) R(r() < .6 ? "#d9a45e" : "#8fb0c4", a + 12 + Math.floor(r() * (w - 30) / 26) * 26, 676 - h + Math.floor(r() * (h - 50) / 34) * 34, 11, 16); }
+  R("#2b2a2f", 260, 250, 700, 420); R("#3a3236", 260, 250, 700, 26); R(G(0, 300, 0, 380, [[0, "#a03328"], [1, "#74211c"]]), 280, 300, 660, 74); for (let i = 0; i < 11; i++) R("#e9dcc6", 280 + i * 60, 300, 30, 74);
+  R(G(300, 390, 300, 670, [[0, "#ffe9bb"], [.5, "#f3b968"], [1, "#a8642c"]]), 300, 392, 400, 250); R("#5a3a28", 494, 392, 12, 250); R("#6b4630", 300, 560, 400, 10); for (let i = 0; i < 12; i++) { const h = 24 + r() * 40; R(["#b4402d", "#3f7a55", "#d9c25a", "#315f93", "#e8e0cf"][i % 5], 316 + i * 31, 560 - h, 22, h); }
+  R(G(740, 400, 740, 670, [[0, "#26404a"], [1, "#16282f"]]), 740, 392, 180, 278); R("#d8a14c", 896, 530, 8, 30); R("#101218", 0, 664, W, 336); R(G(0, 670, 0, 1000, [[0, "#23252d"], [1, "#0d0e13"]]), 0, 670, W, 330);
+  x.globalCompositeOperation = "lighter"; for (let i = 0; i < 70; i++) { const y = 676 + i * 4.6, k = 1 - i / 74, w = 380 - i + r() * 50; R(`rgba(235,160,80,${.17 * k * r()})`, 310 + r() * 40 - 20, y, w, 3.4); R(`rgba(255,60,70,${.16 * k * r()})`, 1010 + r() * 24 - 12, y, 120, 3.4); R(`rgba(255,220,170,${.3 * k * r()})`, 1246 + r() * 12, y, 26, 3.4); } glow(1258, 214, 420, "255,205,140", .55); glow(1066, 420, 240, "255,50,60", .5); glow(500, 520, 420, "255,180,90", .28); x.globalCompositeOperation = "source-over";
+  R("#0c0d11", 1253, 232, 10, 440); R("#0c0d11", 1222, 196, 72, 14); x.fillStyle = "#fff"; x.beginPath(); x.ellipse(1258, 216, 26, 12, 0, 0, 7); x.fill(); x.lineWidth = 9; x.strokeStyle = "#ff5a5f"; x.shadowColor = "#ff2a35"; x.shadowBlur = 26; x.strokeRect(1016, 372, 100, 96); x.beginPath(); x.moveTo(1036, 446); x.lineTo(1066, 394); x.lineTo(1096, 446); x.stroke(); x.lineWidth = 3; x.strokeStyle = "#fff"; x.strokeRect(1016, 372, 100, 96); x.beginPath(); x.moveTo(1036, 446); x.lineTo(1066, 394); x.lineTo(1096, 446); x.stroke(); x.shadowBlur = 0;
+  x.fillStyle = "#1c1a22"; x.beginPath(); x.ellipse(826, 516, 17, 21, 0, 0, 7); x.fill(); x.beginPath(); x.moveTo(792, 566); x.quadraticCurveTo(826, 528, 860, 566); x.lineTo(868, 690); x.lineTo(786, 690); x.fill(); R("#14131a", 800, 686, 20, 84); R("#14131a", 834, 686, 20, 84); x.fillStyle = "#b3262a"; x.beginPath(); x.ellipse(826, 474, 88, 40, 0, Math.PI, 0); x.fill(); R("#7d1a1e", 738, 472, 176, 5); R("#0c0d11", 824, 474, 4, 90); x.fillStyle = "#d8b397"; x.beginPath(); x.ellipse(832, 519, 11, 14, 0, 0, 7); x.fill();
+  return new Promise(q => c.toBlob(q, "image/png")); }
+
+(async () => {
+  try { const r = await fetch("data/common.json"); if (!r.ok) throw new Error("胶片数据没有取到"); C = await r.json(); E = new FilmEngine(cv, C); } catch (e) { note(e.message); return; } self.engine = E;
+  const nf = $("films"); for (const f of C.films) { const b = document.createElement("button"), c = CAN[f.key] || ["#888", "#444", "#fff", ""], i = document.createElement("span"), n = document.createElement("span"); i.className = "can"; i.dataset.i = c[3]; ["--a", "--b", "--c"].forEach((v, j) => i.style.setProperty(v, c[j])); n.className = "n"; n.textContent = f.name; b.dataset.k = f.key; b.append(i, n); b.onclick = () => { pick(f.key); b.scrollIntoView({ inline: "center", block: "nearest" }); }; nf.append(b); }
+  if (!C.films.some(f => f.key === film)) film = C.films[0].key; for (const k in C.formats) { const o = document.createElement("option"); o.value = k; o.textContent = `${FMT[k] || k}（长边 ${C.formats[k]} 毫米）`; $("format").append(o); } if (!C.formats[par.format]) par.format = "35mm";
+  for (const k of ["ev", "over", "grain", "k"]) $(k).oninput = e => set({ [k]: +e.target.value }); for (const k of ["push", "format", "light"]) $(k).onchange = e => set({ [k]: k === "push" ? +e.target.value : e.target.value });
+  $("reset").onclick = () => set({ ...DEF }); $("open").onclick = () => $("file").click(); $("file").onchange = e => { const f = e.target.files[0]; if (f) open(f, f.name); e.target.value = ""; };
+  for (const t of ["dragover", "dragleave", "drop"]) document.addEventListener(t, e => { e.preventDefault(); stage.classList.toggle("drop", t === "dragover"); if (t === "drop" && e.dataTransfer.files[0]) open(e.dataTransfer.files[0], e.dataTransfer.files[0].name); }); addEventListener("paste", e => { const f = [...(e.clipboardData || {}).files || []][0]; if (f) open(f, f.name); });
+  let ov = null; const orig = on => { if (on && src && !ov) { ov = document.createElement("canvas"); ov.id = "orig"; const t = document.createElement("canvas"); t.width = src.im.width; t.height = src.im.height; const sp = src.im.space === "p3" ? "display-p3" : "srgb"; t.getContext("2d", { colorSpace: sp }).putImageData(new ImageData(src.im.data, src.im.width, src.im.height, { colorSpace: sp }), 0, 0); ov.width = E.w; ov.height = E.h; const x = ov.getContext("2d", { colorSpace: sp }); x.imageSmoothingQuality = "high"; x.drawImage(t, 0, 0, E.w, E.h); ov.style.cssText = `width:${cv.style.width};height:${cv.style.height};left:${cv.offsetLeft}px;top:${cv.offsetTop}px;max-width:none;max-height:none`; stage.append(ov); } else if (!on && ov) { ov.remove(); ov = null; } };
+  const cmp = $("cmp"); cmp.onpointerdown = e => { cmp.setPointerCapture(e.pointerId); orig(true); }; cmp.onpointerup = cmp.onpointercancel = cmp.onblur = () => orig(false); cmp.onkeydown = e => { if (e.key === " " || e.key === "Enter") orig(true); }; cmp.onkeyup = () => orig(false); cmp.oncontextmenu = e => e.preventDefault();
+  $("zoom").onclick = async () => { const z = stage.classList.toggle("zoom"); $("zoom").setAttribute("aria-pressed", z); $("zoom").textContent = z ? "回到整张" : "放大到 100%"; await redo(); if (z) { stage.scrollLeft = (stage.scrollWidth - stage.clientWidth) / 2; stage.scrollTop = (stage.scrollHeight - stage.clientHeight) / 2; } };
+  $("exp").onclick = async () => { if (!src || !cur) return; const b = $("exp"); b.disabled = true; note("正在冲印大图"); await wait(); let blob = null; try { E.photo(src.im, src.ex, 3000); blob = await new Promise(r => cv.toBlob(r, "image/jpeg", .95)); } catch (e) { note("导出失败：" + e.message); } await redo(); b.disabled = false; if (!blob) return; const name = `${src.name}_${film.replace("@", "-")}.jpg`;
+    let d = null; try { d = self.claude && claude.use ? await Promise.race([claude.use("downloads"), new Promise(r => setTimeout(r, 3000))]) : null; if (d) { await d.save({ filename: name, data: blob }); return; } } catch (e) { }
+    const im = $("save").querySelector("img"); if (im.src) URL.revokeObjectURL(im.src); im.src = URL.createObjectURL(blob); $("save").showModal(); };
+  $("close").onclick = () => $("save").close(); let rt = 0, lw = innerWidth; addEventListener("resize", () => { fit(); clearTimeout(rt); if (Math.abs(innerWidth - lw) > 40) rt = setTimeout(() => { lw = innerWidth; redo(); }, 400); });
+  E.par = { ...E.par, ...par, push: +par.push }; show(); await pick(film); if (!src) await open(await sample(), "street"); 
+})();
+}
+</script></body></html>

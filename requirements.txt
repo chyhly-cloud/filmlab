@@ -3,3 +3,9 @@ scipy
 rawpy
 colour-science
 pillow
+exifread
+scikit-image
+PyWavelets
+pillow-heif      # HEIC
+tifffile         # 16 位 TIFF
+imagecodecs      # 16 位彩色 PNG、压缩 TIFF
