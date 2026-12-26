@@ -8,7 +8,7 @@ from scipy.optimize import least_squares
 from scipy.signal import fftconvolve
 
 BLACK, SAT, R, NT = 143.0, 3940.0, 12, 48
-FIT = {0: (878, 841, 1), 3: (806, 977, 1), 7: (827, 621, 2), 9: (788, 1256, 2), 10: (728, 1063, 1), 11: (754, 533, 1), 4: (828, 875, 2), 8: (749, 477, 1), 16: (814, 1304, 1)}      # 光点: 行, 列 (半分辨率), 光源个数
+FIT = {0: (878, 841, 1), 3: (806, 977, 1), 7: (827, 621, 2), 9: (788, 1256, 2), 10: (728, 1063, 2), 11: (754, 533, 1), 4: (828, 875, 2), 8: (749, 477, 1), 16: (814, 1304, 1)}      # 光点: 行, 列 (半分辨率), 光源个数
 HOLD = (927, 509); BEACON = (454, 1904)
 
 
@@ -39,7 +39,7 @@ def solve_amp(cols, p, w):
 def fit(g, c, nodes=8):
     ids = list(FIT); P = [patch(g, FIT[i][0], FIT[i][1]) for i in ids]; P = [p / p.max() for p in P]; ns = [FIT[i][2] for i in ids]; yy, xx = np.mgrid[-R:R + 1, -R:R + 1]
     W = [np.where(np.hypot(yy, xx) < 9.5, 1.0, .0).ravel() for _ in P]; off = np.cumsum([0] + [2 * n for n in ns]); q0 = np.r_[np.linspace(-4.5, 4.5, nodes), np.linspace(-1.5, 1.5, nodes), np.zeros(nodes), .9]
-    init = np.concatenate([[0, 0] if n == 1 else [0, 0, 0, -6 if i in (4, 7) else 6] for i, n in zip(ids, ns)]).astype(float)
+    init = np.concatenate([[0, 0] if n == 1 else [0, 0, 0, {4: -6, 7: -6, 10: 3}.get(i, 6)] for i, n in zip(ids, ns)]).astype(float)
     def model(q, j, full=False):
         T = traj(q[:3 * nodes]); y, x, n = FIT[ids[j]]; a, b = path_at(T, y, x, c); o = q[3 * nodes + 1:][off[j]:off[j + 1]].reshape(-1, 2); cols = [spots(a + u, b + v, abs(q[3 * nodes]) + .3) for u, v in o]; z = solve_amp(cols, P[j], W[j]); return sum(k * m for k, m in zip(z, cols)) + z[-1]
     def res(q): k = q[:3 * nodes].reshape(3, nodes); return np.concatenate([((model(q, j) - P[j]).ravel() * W[j]) for j in range(len(P))] + [.02 * np.diff(k, 2, axis=1).ravel(), .01 * k.mean(1)])
