@@ -10,6 +10,7 @@ import numpy as np
 
 from . import develop as V, identify as I, image as M, optics as O, recipe as R
 
+SILVER = {"R": (2.47, .22), "G": (2.37, .18), "B": (1.40, .33)} if os.environ.get("SILVER") == "1" else {}          # T75 第 7 节: 每个记录的总银 g/m² (柯达公开配方的几何平均, 对数标准差)
 USE_HALO = os.environ.get("HALO") == "1"                                                # B 阶段
 WL = tuple(range(400, 661, 20)) + (670, 680, 690, 700, 710, 720, 740); ROOT = Path(__file__).resolve().parents[1]
 LAY = ("快青", "中青", "慢青", "快品", "中品", "慢品", "快黄", "慢黄"); REC = ("R", "G", "B")
@@ -155,7 +156,10 @@ def observe(b, A):
     ab, om = condense(b, A); film, k = make(b, ab); D, g = I.curve_and_interimage(film, k); s, m = grain(film, k); o = np.array([[np.interp(m[i, c], *official_grain()[c]) for c in range(3)] for i in range(len(m))]); return dict(curve=D, inter=g, mtf=mtf(film, k, om), grain=s, grain_official=o, halo=halo(b, A))
 
 
-def residual(v, q): return np.r_[((q["curve"] - I.official()) / SD["curve"]).ravel() * np.sqrt(8 / len(I.X)), ((q["mtf"] - MTF) / SD["mtf"]).ravel(), (np.log(q["grain"] / q["grain_official"]) / SD["grain"]).ravel(), (q["inter"] - I.INTERIMAGE) / SD["inter"], *([(q["halo"][0] - HALO) / SD_HALO] if USE_HALO else []), (v - PRIOR) / WIDTH]
+def total_silver(stack): return {q: sum(c.ag for l in stack for c in l.crystals if c.record == q) for q in REC}
+
+
+def residual(v, q): return np.r_[[np.log(total_silver(build(v)["stack"])[c] / m) / s for c, (m, s) in SILVER.items()], ((q["curve"] - I.official()) / SD["curve"]).ravel() * np.sqrt(8 / len(I.X)), ((q["mtf"] - MTF) / SD["mtf"]).ravel(), (np.log(q["grain"] / q["grain_official"]) / SD["grain"]).ravel(), (q["inter"] - I.INTERIMAGE) / SD["inter"], *([(q["halo"][0] - HALO) / SD_HALO] if USE_HALO else []), (v - PRIOR) / WIDTH]
 
 
 def _obs_job(a): q = observe(build(a[0]), a[1]); return residual(a[0], q), q["halo"][0]
@@ -199,7 +203,7 @@ def show(v, q):
     print("离先验 (标准差):", {n: round(float(x), 1) for n, x in zip(NAMES, (v - PRIOR) / WIDTH) if abs(x) > .7}); b = build(v)
     for l in b["stack"]:
         if l.crystals: print("  ", l.name, "; ".join(f"{c.name} {c.D:.2f}×{c.t:.3f} {c.ag:.3f} g" if c.t else f"{c.name} {c.D:.2f} {c.ag:.3f} g" for c in l.crystals))
-    print("   800T 里吸收染料剩下", round(b["wash"], 3)); print("   吸收染料", {a: round(x, 3) for a, x in b["absorber"].items() if a != "shape"}, "红染料 峰位 / 短波半宽 / 长波半宽 nm", [round(x, 1) for x in b["absorber"]["shape"]["R"]], b["kin"], {a: np.round(x, 2).tolist() for a, x in b["film"].items()}); print("曲线 C M Y 预测 − 官方 (−6…+8 档, 每 2 档)", (q["curve"] - I.official())[4::4].round(3).T.tolist())
+    print("   总银", {a: round(x, 2) for a, x in total_silver(b["stack"]).items()}); print("   800T 里吸收染料剩下", round(b["wash"], 3)); print("   吸收染料", {a: round(x, 3) for a, x in b["absorber"].items() if a != "shape"}, "红染料 峰位 / 短波半宽 / 长波半宽 nm", [round(x, 1) for x in b["absorber"]["shape"]["R"]], b["kin"], {a: np.round(x, 2).tolist() for a, x in b["film"].items()}); print("曲线 C M Y 预测 − 官方 (−6…+8 档, 每 2 档)", (q["curve"] - I.official())[4::4].round(3).T.tolist())
     for j, c in enumerate("RGB"): print("MTF", c, q["mtf"][j].round(2).tolist(), "官方", MTF[j].tolist())
     print("颗粒 预测 ÷ 官方 (−3 / 0 / +2 / +4 档)", (q["grain"] / q["grain_official"]).round(2).T.tolist(), "层间", q["inter"].round(2).tolist(), flush=True)
 
@@ -213,4 +217,4 @@ def start(name):
 if __name__ == "__main__":
     from . import store
     v, q, shapes, A, (jh, C) = identify(int(sys.argv[1]), v=start(sys.argv[3]) if len(sys.argv) > 3 else None); b = build(v); ab, om = condense(b, A); e = errors(q)
-    store.save(sys.argv[2], b, ab, source="docs/tasks/T73_800T_PHYSICAL.md: 样品 200 (US 6,815,153) 用柯达 5219 官方数据联合反推" + (", 光晕能量取自 T68 实测" if USE_HALO else "; 没有用任何 800T 照片"), optics=b["optics"], edge=b["edge"], wash=b["wash"], weighted_errors=e, v=dict(zip(NAMES, np.round(v, 5).tolist())), halo_sd_ln=float(np.sqrt(jh @ C @ jh)), halo_slopes=dict(zip(NAMES, np.round(jh, 3).tolist())), posterior_sd=dict(zip(NAMES, np.round(np.sqrt(np.diag(C)), 3).tolist()))); show(v, q)                              # 先存后印: 打印出错不能丢结果
+    store.save(sys.argv[2], b, ab, source="docs/tasks/T73_800T_PHYSICAL.md: 样品 200 (US 6,815,153) 用柯达 5219 官方数据联合反推" + (", 光晕能量取自 T68 实测" if USE_HALO else ("; 总银取自公开配方" if SILVER else "") + "; 没有用任何 800T 照片"), optics=b["optics"], edge=b["edge"], wash=b["wash"], weighted_errors=e, v=dict(zip(NAMES, np.round(v, 5).tolist())), halo_sd_ln=float(np.sqrt(jh @ C @ jh)), halo_slopes=dict(zip(NAMES, np.round(jh, 3).tolist())), posterior_sd=dict(zip(NAMES, np.round(np.sqrt(np.diag(C)), 3).tolist()))); show(v, q)                              # 先存后印: 打印出错不能丢结果
