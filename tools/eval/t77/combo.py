@@ -3,7 +3,7 @@ import os, sys, warnings
 from pathlib import Path
 import numpy as np
 warnings.filterwarnings("ignore"); HERE = Path(__file__).resolve().parent; sys.path[:0] = [str(HERE.parents[2]), str(HERE.parent), str(HERE.parent / "t73"), str(HERE)]
-V = (("甲", .146), ("甲", .230), ("乙", .146), ("乙", .230)) if not (os.environ.get("RGB") or os.environ.get("RED")) else (("戊", .146), ("戊", .230)) if os.environ.get("RED") else (("丁", .146), ("丁", .230)); NOW = .094          # RGB=1: 第 8 节, 三通道各用实测; RED=1: 第 11 节, 红色光源按发光光谱
+V = (("甲", .146), ("甲", .230), ("乙", .146), ("乙", .230)) if not (os.environ.get("RGB") or os.environ.get("RED")) else (("戊", .146), ("戊", .230)) if os.environ.get("RED") else (("丁", .146), ("丁", .230)); NOW = .094          # RGB=1: 第 8 节, 三通道各用实测; RED=1: 第 11 节, 红色光源按发光光谱; RED=2: 第 13 节, 只限平均亮度 > 截断 + 1 档的
 
 
 
@@ -34,7 +34,9 @@ def red_lamps(Z):
         if near.sum() < 6 or far.sum() < 6: continue
         c = (a[q][near] - np.median(a[q][far], 0)).sum(0)
         if c[0] <= .02 * near.sum() or c[1] > .37 * c[0] or c[2] > c[0]: continue
-        R[j] = (max(c[1] / c[0], 1e-3), max(c[2] / c[0], 1e-3)); t = row.get(j); f = t[3] * t[4] if t is not None and ok(t) else F[j, 0]; A = int(own.sum()); s = np.minimum(a[q][own], 1).sum(0); tot = f + s[0]; F[j] = [f, tot * R[j][0] - s[1], tot * R[j][1] - s[2]]
+        R[j] = (max(c[1] / c[0], 1e-3), max(c[2] / c[0], 1e-3)); t = row.get(j); f = t[3] * t[4] if t is not None and ok(t) else F[j, 0]; A = int(own.sum())
+        if os.environ.get("RED") == "2" and not (t is not None and ok(t) and np.log2(1 + f / A) > 1): del R[j]; continue          # 第 13 节: 只认不可能是反射的
+        s = np.minimum(a[q][own], 1).sum(0); tot = f + s[0]; F[j] = [f, tot * R[j][0] - s[1], tot * R[j][1] - s[2]]
     return R, F
 
 
